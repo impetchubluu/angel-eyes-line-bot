@@ -1,0 +1,383 @@
+const encoder = new TextEncoder();
+const help = 'รายจ่าย: ส่งสลิป → เลือกหมวด → ตรวจยอด → บันทึกหรือยกเลิก\nรับเงิน/รายการไม่มีสลิป: พิมพ์ ลงบัญชี\nบันทึกเช่า: 930 สีเงิน ใน ฬ 3 วัน ปีเกิด 2543 มัดจำ 40%\nหรือ ลงบัญชี M10 นอกจุฬา 1 วัน ปีเกิด 2551 มัดจำ\nข้อมูลครบแล้วกดปุ่ม บันทึกยอด\nแก้วัน: พิมพ์ แก้วัน แล้วเลือกบิล\nตัวอย่างวัน/เวลา/สถานที่: 20/12/2569 10:00 22/12/2569 18:00 | สยาม\nยกเลิกยอด: ยกเลิก LN-…';
+const text = value => ({type:'text',text:value});
+function parseCommand(value) {
+  const input=value.trim().normalize('NFKC').replace(/\u0e4d\u0e32/g,'\u0e33').replace(/^(?:บันทึกเช่า:|ลงบัญชี|เช็กเรท|เช็คเรท|เช็กราคา|เช็คราคา)\s*/u,'');
+  const cancel=/^ยกเลิก\s+(LN-[0-9A-HJKMNP-TV-Z]{26})$/i.exec(input);
+  if(cancel) return {mode:'V',gear:cancel[1].toUpperCase(),input};
+  const quote=/^(.{1,70}?)\s+(ใน|นอก)(?:\s*ฬ|\s*จุฬา)?\s*(\d{1,3}|หนึ่ง)\s*(?:วัน)?(?:\s+(?:ปีเกิด|เกิด)\s*(\d{4}))?(?:\s+(?:(เต็ม|รับเต็ม|มัดจำ(?:\s*40%)?|ค้าง|ยังไม่รับ)|(?:รับบางส่วน|รับ)\s*(\d+(?:\.\d{1,2})?)(?:\s*บาท)?))?$/u.exec(input);
+  if(!quote||Number(quote[3])<1||Number(quote[3])>36) return null;
+  const payment=quote[5]||(quote[6]?'รับบางส่วน':null);
+  const accountingInput=input.replace(/\s+(?:เต็ม|รับเต็ม|มัดจำ(?:\s*40%)?|ค้าง|ยังไม่รับ|(?:รับบางส่วน|รับ)\s*\d+(?:\.\d{1,2})?\s*(?:บาท)?)$/u,'').trim();
+  return {mode:'Q',gear:quote[1].trim(),tier:quote[2]==='ใน'?0:1,days:quote[3]==='หนึ่ง'?1:Number(quote[3]),birthYear:quote[4]?Number(quote[4]):null,payment,paymentAmount:quote[6]?Number(quote[6]):null,input:accountingInput};
+}
+const bytesToBase64 = bytes => btoa(String.fromCharCode(...new Uint8Array(bytes)));
+const base64ToBytes = value => Uint8Array.from(atob(value), c => c.charCodeAt(0));
+const toUrl = value => value.replace(/\+/g,'-').replace(/\//g,'_').replace(/=+$/,'');
+const fromUrl = value => value.replace(/-/g,'+').replace(/_/g,'/');
+const key = secret => crypto.subtle.importKey('raw', encoder.encode(secret), {name:'HMAC',hash:'SHA-256'}, false, ['sign','verify']);
+async function sign(secret, value) {
+  return toUrl(bytesToBase64(await crypto.subtle.sign('HMAC',await key(secret),encoder.encode(value))));
+}
+async function isSigned(secret, signature, bytes) {
+  try { return Boolean(signature) && await crypto.subtle.verify('HMAC',await key(secret),base64ToBytes(signature),bytes); }
+  catch { return false; }
+}
+const money = cents => (cents/100).toLocaleString('en',{minimumFractionDigits:2,maximumFractionDigits:2}) + ' บาท';
+const slipExpenseCategories=['ค่าซ่อม','ค่าขนส่ง','ซื้อฟิล์ม','ค่าโฆษณา','ค่าใช้จ่ายอื่น','ซื้อกล้อง/อุปกรณ์'];
+function arrayBufferToBase64(buffer) {
+  const bytes=new Uint8Array(buffer); let binary='';
+  for (let offset=0;offset<bytes.length;offset+=0x8000) binary+=String.fromCharCode(...bytes.subarray(offset,Math.min(offset+0x8000,bytes.length)));
+  return btoa(binary);
+}
+function normalizeThaiDigits(value) {
+  const thai='๐๑๒๓๔๕๖๗๘๙';
+  return String(value||'').normalize('NFKC').replace(/\u0e4d\u0e32/g,'\u0e33').replace(/[๐-๙]/g,d=>String(thai.indexOf(d)));
+}
+function amountValuesFromLine(value) {
+  const line=normalizeThaiDigits(value); const values=[];
+  const pattern=/(?:฿\s*|THB\s*)?(\d{1,3}(?:,\d{3})+|\d{1,9})(?:\.(\d{1,2}))?\s*(?:บาท|THB)?/gi;
+  for (const match of line.matchAll(pattern)) {
+    const amount=Number(match[1].replace(/,/g,'')+(match[2]!==undefined?'.'+match[2]:''));
+    if (!Number.isFinite(amount)||amount<=0||amount>1000000) continue;
+    const cents=Math.round(amount*100);
+    if (Number.isSafeInteger(cents)&&cents>0&&cents<=100000000) values.push(cents);
+  }
+  return values;
+}
+function diagnoseSlipAmount(ocrText) {
+  const sourceText=String(ocrText||'');
+  const lines=normalizeThaiDigits(sourceText).replace(/\r/g,'').split('\n').map(line=>line.replace(/\s+/g,' ').trim()).filter(Boolean);
+  const labels=/(จำนวนเงิน(?:ที่โอน)?|จำนวน|ยอด(?:เงิน|โอน|ชำระ)?|ยอดที่โอน|transfer\s+amount|amount|total)\s*[:：]?\s*/i;
+  const values=new Set(); let labelsFound=0; let source='none';
+  for(let i=0;i<lines.length;i++) {
+    const match=labels.exec(lines[i]); if(!match) continue; labelsFound++;
+    let found=amountValuesFromLine(lines[i].slice(match.index+match[0].length).trim());
+    for(let j=i+1;!found.length&&j<Math.min(lines.length,i+3);j++) {
+      if(labels.test(lines[j])) break;
+      if(/(?:วันที่|เวลา|เลขที่|หมายเลข|อ้างอิง|ค่าธรรมเนียม|reference|account|fee)/i.test(lines[j])||/\d{1,2}[\/-]\d{1,2}[\/-]\d{2,4}|\d{1,2}:\d{2}/.test(lines[j])) continue;
+      found=amountValuesFromLine(lines[j]);
+    }
+    if(found.length) { source='label'; for(const cents of found) values.add(cents); }
+  }
+  if(values.size===0) {
+    for(const line of lines) {
+      if(!/(?:฿|บาท|THB)/i.test(line)) continue;
+      for(const cents of amountValuesFromLine(line)) values.add(cents);
+    }
+    if(values.size) source='currency';
+  }
+  if(values.size===0&&(labelsFound>0||/(?:จ่ายบิลสำเร็จ|โอนเงินสำเร็จ|ชำระเงินสำเร็จ|SCB|K\+|K\s?PLUS|ไทยพาณิชย์|กสิกร)/i.test(sourceText))) {
+    for(const line of lines) {
+      if(/(?:วันที่|เวลา|เลขที่|หมายเลข|อ้างอิง|รหัส|biller|reference|account|fee)/i.test(line)||/\d{1,2}[\/-]\d{1,2}[\/-]\d{2,4}|\d{1,2}:\d{2}/.test(line)) continue;
+      if(/\d{1,2}\.\d{1,2}\.\d{2,4}/.test(line)) continue;
+      const decimals=line.match(/(?:฿\s*|THB\s*)?(?:\d{1,3}(?:,\d{3})+|\d{1,7})\.\d{1,2}\s*(?:บาท|THB)?/gi)||[];
+      for(const decimal of decimals) for(const cents of amountValuesFromLine(decimal)) values.add(cents);
+    }
+    if(values.size) source=labelsFound?'label-decimal':'decimal';
+  }
+  return {amountCents:values.size===1?[...values][0]:null,textLength:sourceText.length,labelsFound,candidateCount:values.size,source};
+}
+function parseSlipAmount(ocrText) { return diagnoseSlipAmount(ocrText).amountCents; }
+function parseSlipNote(ocrText) {
+  const lines=String(ocrText||'').replace(/\r/g,'').split('\n').map(line=>line.trim()).filter(Boolean);
+  const label=/(หมายเหตุ(?:การโอน)?|บันทึกช่วยจำ|ข้อความถึงผู้รับ|memo|note)\s*[:：]?\s*/i;
+  for (let i=0;i<lines.length;i++) {
+    const match=label.exec(lines[i]); if(!match) continue;
+    let note=lines[i].slice(match.index+match[0].length).trim();
+    if (!note&&lines[i+1]) note=lines[i+1].trim();
+    if (/^(?:-|ไม่มี|ไม่ระบุ|none)$/i.test(note)) return '';
+    return note.replace(/[\r\n\t]+/g,' ').slice(0,120);
+  }
+  return '';
+}
+async function slipAction(env,event,id,category,expires,intent,purpose,buttonLabel=category) {
+  const payload=toUrl(bytesToBase64(encoder.encode(JSON.stringify([id,category,expires]))));
+  const binding=[event.source.groupId,event.source.userId,payload].join('|');
+  const sig=await sign(env.LINE_SHEETS_SECRET,purpose+'|'+binding);
+  const data=intent+'.'+payload+'.'+sig;
+  if (data.length>300) throw Error('slip action exceeds LINE limit');
+  return {type:'postback',label:String(buttonLabel||category||'ยืนยัน').slice(0,20),data,displayText:String(buttonLabel||category||'ยืนยัน')};
+}
+async function expenseSlipPrompt(env,event) {
+  if (!env.VISION_API_KEY) return reply(env,event.replyToken,[text('OCR ยังไม่ได้ตั้งค่า กรุณาพิมพ์ ลงบัญชี เพื่อกรอกเอง')]);
+  const reserve=await callSheet(env,'ocrReserve',{eventId:event.webhookEventId});
+  if (!reserve.ok) return reply(env,event.replyToken,[text(reserve.message||'ตรวจโควตา OCR ไม่ได้')]);
+  if (reserve.duplicate) return;
+  if (!reserve.allowed) return reply(env,event.replyToken,[text('เดือนนี้ใช้ OCR ครบ 1,000 รูปแล้ว เพื่อไม่ให้เกินโควตาฟรี กรุณาพิมพ์ ลงบัญชี แล้วเลือก จ่ายเงิน เพื่อบันทึกเอง')]);
+  const content=await fetch('https://api-data.line.me/v2/bot/message/'+encodeURIComponent(event.message.id)+'/content',{headers:{Authorization:'Bearer '+env.LINE_ACCESS_TOKEN},signal:AbortSignal.timeout(15000)});
+  if (!content.ok) return reply(env,event.replyToken,[text('เปิดรูปสลิปไม่ได้ กรุณาส่งรูปอีกครั้ง หรือพิมพ์ ลงบัญชี')]);
+  const image=await content.arrayBuffer();
+  if (!image.byteLength||image.byteLength>6500000) return reply(env,event.replyToken,[text('รูปใหญ่หรืออ่านไม่ได้ กรุณาส่งรูปสลิปที่ชัดและไม่เกิน 6 MB')]);
+  const vision=await fetch('https://vision.googleapis.com/v1/images:annotate',{method:'POST',headers:{'Content-Type':'application/json','X-Goog-Api-Key':env.VISION_API_KEY},body:JSON.stringify({requests:[{image:{content:arrayBufferToBase64(image)},features:[{type:'DOCUMENT_TEXT_DETECTION',maxResults:1}]}]}),signal:AbortSignal.timeout(20000)});
+  if (!vision.ok) return reply(env,event.replyToken,[text('อ่านสลิปไม่สำเร็จ กรุณาส่งรูปใหม่ หรือพิมพ์ ลงบัญชี')]);
+  const visionResult=await vision.json();
+  const ocrText=String(visionResult?.responses?.[0]?.fullTextAnnotation?.text||'');
+  const slipOcr=diagnoseSlipAmount(ocrText);
+  console.log('slip_ocr_diagnostic',JSON.stringify(slipOcr));
+  const cents=slipOcr.amountCents;
+  if (!cents) return reply(env,event.replyToken,[text('ยังอ่านยอดจากสลิปได้ไม่ชัด กรุณาส่งรูปใหม่ให้เห็นยอดเต็ม หรือพิมพ์ ลงบัญชี แล้วเลือก จ่ายเงิน')]);
+  const id=/^[0-9A-HJKMNP-TV-Z]{26}$/.test(String(event.webhookEventId||''))?event.webhookEventId:makeFlowId();
+  const note=parseSlipNote(ocrText);
+  const prepared=await callSheet(env,'slipPrepare',{id,groupId:event.source.groupId,userId:event.source.userId,cents,note});
+  if (!prepared.ok) return reply(env,event.replyToken,[text(prepared.message||'เตรียมรายการสลิปไม่ได้ กรุณาลองใหม่')]);
+  const expires=Date.now()+10*60*1000;
+  const items=await Promise.all(slipExpenseCategories.map(async category=>({type:'action',action:await slipAction(env,event,id,category,expires,'e','slip-choice')})));
+  return reply(env,event.replyToken,[{type:'text',text:'อ่านยอดได้ '+money(cents)+'\nเลือกหมวดรายจ่าย:',quickReply:{items}}]);
+}
+
+const configuredStaff = env => new Set((env.LINE_STAFF_IDS||'').split(',').map(value=>value.trim()).filter(Boolean));
+const makeFlowId = () => { const alphabet='0123456789ABCDEFGHJKMNPQRSTVWXYZ'; const bytes=crypto.getRandomValues(new Uint8Array(26)); return Array.from(bytes,n=>alphabet[n&31]).join(''); };
+async function flowPostbackAction(env,event,button) {
+  const payload=toUrl(bytesToBase64(encoder.encode(JSON.stringify([String(button.text),Date.now()+10*60*1000]))));
+  const binding=[event.source.groupId,event.source.userId,payload].join('|');
+  const sig=await sign(env.LINE_SHEETS_SECRET,'flow|'+binding);
+  const data='f.'+payload+'.'+sig;
+  if(data.length>300) throw Error('flow postback exceeds LINE limit');
+  return {type:'postback',label:String(button.label).slice(0,20),data};
+}
+async function flowMessage(env,event,result) {
+  if (result.saved) {
+    const lines=[result.rentAmount?'บันทึกรายการและบิลจองแล้ว':'บันทึกลงจดยอดแล้ว',result.category]; if(result.rentAmount) lines.push('บิลจอง · รอนัดวัน');
+    if (result.rentAmount) lines.push('ค่าเช่าเต็ม '+money(result.rentAmount));
+    if (result.cashAmount) lines.push((result.sign>0?'รับเงินจริง ':'จ่ายเงินจริง ')+money(result.cashAmount)+(result.method?' · '+result.method:''));
+    else lines.push(result.rentAmount?'ยังไม่ลงเงินเข้าในจดยอด':'ยังไม่มีเงินเข้า/ออกวันนี้');
+    if (result.rentalId) lines.push('รหัสรายการเช่า '+result.rentalId);
+    return {type:'text',text:lines.join('\n')};
+  }
+  const buttons=result.confirm?[{label:'บันทึกยอด',text:'บันทึกยอด'},{label:'ยกเลิก',text:'ยกเลิก'}]:(result.buttons||[]);
+  const messageText=result.confirm?result.summary:(result.prompt||'');
+  if(buttons.length&&buttons.length<=4) {
+    const actions=await Promise.all(buttons.map(button=>flowPostbackAction(env,event,button)));
+    return {type:'template',altText:String(messageText).slice(0,400),template:{type:'buttons',text:String(messageText).slice(0,160),actions}};
+  }
+  const fallback=buttons.length>4?messageText+'\nพิมพ์ตัวเลือกที่ต้องการ:\n'+buttons.map(button=>'• '+button.label).join('\n'):messageText;
+  const message={type:'text',text:fallback};
+  if (buttons.length) message.quickReply={items:buttons.slice(0,13).map(b=>({type:'action',action:{type:'message',label:String(b.label).slice(0,20),text:String(b.text)}}))};
+  return message;
+}
+async function callSheet(env, phase, command) {
+  const body = JSON.stringify({phase,issued:Date.now(),command}).replace(/[^\x20-\x7e]/g,c=>String.fromCharCode(92)+'u'+c.charCodeAt(0).toString(16).padStart(4,'0'));
+  const sig = await sign(env.LINE_SHEETS_SECRET,body);
+  const res = await fetch(env.LINE_SHEETS_URL,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({body,sig}),signal:AbortSignal.timeout(18000)});
+  if(!res.ok) throw Error('Sheets service error');
+  return res.json();
+}
+async function reply(env, replyToken, messages) {
+  const res = await fetch('https://api.line.me/v2/bot/message/reply',{method:'POST',headers:{'Content-Type':'application/json',Authorization:'Bearer '+env.LINE_ACCESS_TOKEN},body:JSON.stringify({replyToken,messages}),signal:AbortSignal.timeout(8000)});
+  if(!res.ok) throw Error('LINE reply error '+res.status);
+}
+async function createPrompt(env,event,command,preview) {
+  const compact = JSON.stringify([command.mode,command.mode==='V'?command.gear:preview.gear,command.tier,command.days,command.id,Date.now()+10*60*1000,preview.amount]);
+  const payload = toUrl(bytesToBase64(encoder.encode(compact)));
+  const binding = [event.source.groupId,event.source.userId,payload].join('|');
+  const sig = await sign(env.LINE_SHEETS_SECRET,'confirm|'+binding);
+  const data = 'a.'+payload+'.'+sig;
+  if(data.length>300) throw Error('postback exceeds LINE limit');
+  const details = [command.mode==='V'?'ยกเลิกยอด':'ราคาเช่าเต็ม',preview.gear,preview.color,preview.tier,preview.days+' วัน',money(preview.amount)].filter(Boolean).join(' · ');
+  const message = {type:'template',altText:'ตรวจยอดก่อนยืนยัน · '+details,template:{type:'buttons',text:details,actions:[{type:'postback',label:'ยืนยัน',data} ]}};
+  await reply(env,event.replyToken,[message]);
+}
+async function datePickAction(env,event,item) {
+  const payload=toUrl(bytesToBase64(encoder.encode(JSON.stringify([item.bookingId,Date.now()+10*60*1000]))));
+  const binding=[event.source.groupId,event.source.userId,payload].join('|');
+  const sig=await sign(env.LINE_SHEETS_SECRET,'date-pick|'+binding);
+  const data='s.'+payload+'.'+sig;
+  if(data.length>300) throw Error('date pick postback exceeds LINE limit');
+  const label=(String(item.gear||'กล้อง').slice(0,9)+' '+String(item.days||0)+'ว #'+String(item.bookingId).slice(-4)).slice(0,20);
+  return {type:'postback',label,data};
+}
+async function dateMoreAction(env,event,offset) {
+  const payload=toUrl(bytesToBase64(encoder.encode(JSON.stringify([offset,Date.now()+10*60*1000]))));
+  const binding=[event.source.groupId,event.source.userId,payload].join('|');
+  const sig=await sign(env.LINE_SHEETS_SECRET,'date-more|'+binding);
+  return {type:'postback',label:'ดูรายการถัดไป',data:'m.'+payload+'.'+sig};
+}
+async function dateListPrompt(env,event,page) {
+  if(!page.items||!page.items.length) return reply(env,event.replyToken,[text(page.offset?'ไม่มีรายการถัดไป':'ไม่มีบิลที่ยังใช้งาน')]);
+  const lines=page.items.map(item=>('#'+String(item.bookingId).slice(-4)+' '+String(item.gear||'').slice(0,12)+' · '+item.days+'วัน · '+money(item.amount)+' · '+(item.pickupLocation||item.returnLocation||'ไม่ระบุที่')).slice(0,48));
+  const actions=await Promise.all(page.items.map(item=>datePickAction(env,event,item)));
+  if(page.nextOffset!==null&&page.nextOffset!==undefined) actions.push(await dateMoreAction(env,event,page.nextOffset));
+  return reply(env,event.replyToken,[{type:'template',altText:'เลือกบิลที่ต้องการแก้วัน',template:{type:'buttons',text:(lines.join('\n')+'\nกดปุ่มของบิลที่ต้องการ').slice(0,160),actions}}]);
+}
+async function dateConfirmPrompt(env,event,command,preview) {
+  const compact=JSON.stringify([command.bookingId,command.pickupDate,command.pickupTime,command.returnDate,command.returnTime,command.pickupLocation||'',command.returnLocation||'',Date.now()+10*60*1000]);
+  const payload=toUrl(bytesToBase64(encoder.encode(compact)));
+  const binding=[event.source.groupId,event.source.userId,payload].join('|');
+  const sig=await sign(env.LINE_SHEETS_SECRET,'date-confirm|'+binding);
+  const data='d.'+payload+'.'+sig;
+  if(data.length>300) throw Error('date confirm postback exceeds LINE limit');
+  const details=['แก้วัน #'+String(command.bookingId).slice(-4),preview.gear,'รับ '+preview.pickup+' @ '+(preview.pickupLocation||'ไม่ระบุที่'),'คืน '+preview.return+' @ '+(preview.returnLocation||'ไม่ระบุที่')].join(' · ');
+  return reply(env,event.replyToken,[{type:'template',altText:'ยืนยันวันรับ/คืน · '+details,template:{type:'buttons',text:details.slice(0,160),actions:[{type:'postback',label:'ยืนยันวัน',data}]}}]);
+}
+
+async function onPostback(env,event) {
+  const [intent,payload,sig,extra] = String(event.postback?.data||'').split('.');
+  if (!payload||!sig||extra||payload.length>244) return;
+  const binding=[event.source.groupId,event.source.userId,payload].join('|');
+  if(intent==='f') {
+    if(!await isSigned(env.LINE_SHEETS_SECRET,fromUrl(sig),encoder.encode('flow|'+binding))) return reply(env,event.replyToken,[text('ปุ่มนี้ไม่ถูกต้อง กรุณาเริ่มแบบฟอร์มใหม่')]);
+    const [choice,expires]=JSON.parse(new TextDecoder().decode(base64ToBytes(fromUrl(payload))));
+    if(Date.now()>expires) return reply(env,event.replyToken,[text('ปุ่มหมดอายุ พิมพ์ ลงบัญชี เพื่อเริ่มใหม่')]);
+    const flow=await callSheet(env,'flowStep',{groupId:event.source.groupId,userId:event.source.userId,text:choice,eventId:event.webhookEventId});
+    if(!flow.ok) return reply(env,event.replyToken,[text(flow.message||'ระบบชีตยังไม่พร้อม')]);
+    if(flow.saved||flow.active) return reply(env,event.replyToken,[await flowMessage(env,event,flow)]);
+    return reply(env,event.replyToken,[text('ไม่พบแบบฟอร์มที่กำลังกรอก พิมพ์ ลงบัญชี เพื่อเริ่มใหม่')]);
+  }
+  if(intent==='m') {
+    if(!await isSigned(env.LINE_SHEETS_SECRET,fromUrl(sig),encoder.encode('date-more|'+binding))) return reply(env,event.replyToken,[text('ปุ่มหมดอายุ พิมพ์ แก้วัน เพื่อเริ่มใหม่')]);
+    const [offset,expires]=JSON.parse(new TextDecoder().decode(base64ToBytes(fromUrl(payload))));
+    if(Date.now()>expires) return reply(env,event.replyToken,[text('ปุ่มหมดอายุ พิมพ์ แก้วัน เพื่อเริ่มใหม่')]);
+    const page=await callSheet(env,'bookingDateList',{offset});
+    if(!page.ok) return reply(env,event.replyToken,[text(page.message||'ดูรายการจองไม่ได้')]);
+    return dateListPrompt(env,event,page);
+  }
+  if(intent==='s') {
+    if(!await isSigned(env.LINE_SHEETS_SECRET,fromUrl(sig),encoder.encode('date-pick|'+binding))) return reply(env,event.replyToken,[text('ให้คนที่พิมพ์ แก้วัน เป็นคนเลือกบิล')]);
+    const [bookingId,expires]=JSON.parse(new TextDecoder().decode(base64ToBytes(fromUrl(payload))));
+    if(Date.now()>expires) return reply(env,event.replyToken,[text('ปุ่มหมดอายุ พิมพ์ แก้วัน เพื่อเริ่มใหม่')]);
+    const selected=await callSheet(env,'bookingDateSelect',{bookingId,groupId:event.source.groupId,userId:event.source.userId});
+    if(!selected.ok) return reply(env,event.replyToken,[text(selected.message||'เลือกรายการนี้ไม่ได้')]);
+    return reply(env,event.replyToken,[text('เลือก '+selected.gear+' · '+selected.days+' วัน · '+money(selected.amount)+'\nส่งวัน/เวลา พร้อมสถานที่รับ หรือใส่สถานที่รับและคืนแยกด้วย |\n20/12/2569 10:00 22/12/2569 18:00 | สยาม')]);
+  }
+  if(intent==='d') {
+    if(!await isSigned(env.LINE_SHEETS_SECRET,fromUrl(sig),encoder.encode('date-confirm|'+binding))) return reply(env,event.replyToken,[text('ปุ่มนี้ไม่ถูกต้อง กรุณาแก้วันใหม่')]);
+    const [bookingId,pickupDate,pickupTime,returnDate,returnTime,pickupLocation,returnLocation,expires]=JSON.parse(new TextDecoder().decode(base64ToBytes(fromUrl(payload))));
+    if(Date.now()>expires) return reply(env,event.replyToken,[text('ปุ่มหมดอายุ กรุณาเลือกบิลและวันใหม่')]);
+    const result=await callSheet(env,'bookingDateConfirm',{bookingId,pickupDate,pickupTime,returnDate,returnTime,pickupLocation,returnLocation,groupId:event.source.groupId,userId:event.source.userId});
+    if(!result.ok) return reply(env,event.replyToken,[text(result.message||'แก้วันนัดไม่ได้')]);
+    return reply(env,event.replyToken,[text((result.message||'บันทึกวันนัดแล้ว')+'\n'+result.gear+'\nรับ '+result.pickup+' @ '+(result.pickupLocation||'ไม่ระบุที่')+'\nคืน '+result.return+' @ '+(result.returnLocation||'ไม่ระบุที่'))]);
+  }
+  if(intent==='e') {
+    if(!await isSigned(env.LINE_SHEETS_SECRET,fromUrl(sig),encoder.encode('slip-choice|'+binding))) return reply(env,event.replyToken,[text('ปุ่มเลือกหมวดไม่ถูกต้อง ส่งสลิปใหม่')]);
+    let values; try { values=JSON.parse(new TextDecoder().decode(base64ToBytes(fromUrl(payload)))); } catch { return reply(env,event.replyToken,[text('ปุ่มหมดอายุ ส่งสลิปใหม่')]); }
+    const [id,category,expires]=values;
+    if(Date.now()>expires) return reply(env,event.replyToken,[text('รายการหมดเวลา ส่งสลิปใหม่')]);
+    const preview=await callSheet(env,'slipPreview',{id,category,groupId:event.source.groupId,userId:event.source.userId});
+    if(!preview.ok) return reply(env,event.replyToken,[text(preview.message||'เปิดรายการสลิปไม่ได้ ส่งสลิปใหม่')]);
+    const confirmAction=await slipAction(env,event,id,category,expires,'x','slip-confirm','บันทึก');
+    const cancelAction=await slipAction(env,event,id,category,expires,'z','slip-cancel','ยกเลิก');
+    const summary=['ตรวจรายการรายจ่าย',category+' · '+money(preview.cents)+' · โอน',preview.note?'หมายเหตุ '+String(preview.note).slice(0,64):null].filter(Boolean).join('\n');
+    return reply(env,event.replyToken,[{type:'template',altText:summary.slice(0,400),template:{type:'buttons',text:summary.slice(0,160),actions:[confirmAction,cancelAction]}}]);
+  }
+  if(intent==='x') {
+    if(!await isSigned(env.LINE_SHEETS_SECRET,fromUrl(sig),encoder.encode('slip-confirm|'+binding))) return reply(env,event.replyToken,[text('ให้คนที่ส่งสลิปเป็นคนกดยืนยัน')]);
+    let values; try { values=JSON.parse(new TextDecoder().decode(base64ToBytes(fromUrl(payload)))); } catch { return reply(env,event.replyToken,[text('ปุ่มหมดอายุ ส่งสลิปใหม่')]); }
+    const [id,category,expires]=values;
+    if(Date.now()>expires) return reply(env,event.replyToken,[text('รายการหมดเวลา ส่งสลิปใหม่')]);
+    const result=await callSheet(env,'slipConfirm',{id,category,groupId:event.source.groupId,userId:event.source.userId});
+    if(!result.ok) return reply(env,event.replyToken,[text(result.message||'ลงรายจ่ายไม่ได้')]);
+    if(result.duplicate) return reply(env,event.replyToken,[text('รายการนี้ลงบัญชีแล้ว ไม่มีการบันทึกซ้ำ')]);
+    return reply(env,event.replyToken,[text('บันทึกรายจ่ายแล้ว\n'+result.category+' · '+money(result.cashAmount)+' · โอน'+(result.note?'\nหมายเหตุ '+result.note:'')+'\nอ้างอิง '+result.id)]);
+  }
+  if(intent==='z') {
+    if(!await isSigned(env.LINE_SHEETS_SECRET,fromUrl(sig),encoder.encode('slip-cancel|'+binding))) return reply(env,event.replyToken,[text('ให้คนที่ส่งสลิปเป็นคนยกเลิก')]);
+    let values; try { values=JSON.parse(new TextDecoder().decode(base64ToBytes(fromUrl(payload)))); } catch { return reply(env,event.replyToken,[text('ปุ่มหมดอายุ ส่งสลิปใหม่')]); }
+    const [id,category,expires]=values;
+    if(Date.now()>expires) return reply(env,event.replyToken,[text('รายการหมดเวลา ไม่มีการลงบัญชี')]);
+    const result=await callSheet(env,'slipCancel',{id,category,groupId:event.source.groupId,userId:event.source.userId});
+    if(!result.ok) return reply(env,event.replyToken,[text(result.message||'ยกเลิกรายการสลิปไม่ได้')]);
+    return reply(env,event.replyToken,[text(result.duplicate?'รายการสลิปนี้หมดหรือยกเลิกไปแล้ว ไม่มีการลงบัญชี':'ยกเลิกรายการสลิปแล้ว ไม่มีการลงบัญชี')]);
+  }
+  if(intent!=='a') return;
+  if(!await isSigned(env.LINE_SHEETS_SECRET,fromUrl(sig),encoder.encode('confirm|'+binding))) return reply(env,event.replyToken,[text('ให้คนที่พิมพ์คำสั่งเป็นคนกดยืนยัน')]);
+  const [mode,gear,tier,days,id,expires,expected] = JSON.parse(new TextDecoder().decode(base64ToBytes(fromUrl(payload))));
+  if(Date.now()>expires) return reply(env,event.replyToken,[text('รายการหมดเวลาแล้ว กรุณาพิมพ์คำสั่งใหม่')]);
+  const result = await callSheet(env,'confirm',{mode,gear,tier,days,id,expected});
+  if(!result.ok) return reply(env,event.replyToken,[text(result.message||'ระบบชีตยังไม่พร้อม')]);
+  const status = result.voided ? (result.duplicate?'ยกเลิกไว้แล้ว':'ยกเลิกแล้ว') : (result.duplicate?'เคยลงยอดนี้แล้ว':'บันทึกยอดและบิลจองแล้ว');
+  return reply(env,event.replyToken,[text(status+' · '+money(result.amount)+'\nรหัสรายการ '+result.id+(result.voided?'':'\nพิมพ์ แก้วัน เพื่อใส่วันนัด'))]);
+}
+async function sendDailyDigest(env) {
+  if(!env.LINE_TEAM_GROUP_ID||!env.LINE_ACCESS_TOKEN) throw Error('reminder target not configured');
+  const due=await callSheet(env,'dailyReminderDue',{});
+  if(!due.ok) throw Error(due.message||'could not read today schedule');
+  if(!Array.isArray(due.events)||!due.events.length) return;
+  const lines=due.events.map(item=>'• '+item.kind+' '+item.time+' · '+item.gear+' · '+(item.location||'ไม่ระบุสถานที่')+' · #'+String(item.bookingId).slice(-4));
+  const message='คิววันนี้ '+due.date+'\n'+lines.join('\n');
+  const response=await fetch('https://api.line.me/v2/bot/message/push',{method:'POST',headers:{'Authorization':'Bearer '+env.LINE_ACCESS_TOKEN,'Content-Type':'application/json'},body:JSON.stringify({to:env.LINE_TEAM_GROUP_ID,messages:[{type:'text',text:message.slice(0,4500)}]})});
+  if(!response.ok) throw Error('LINE push failed '+response.status);
+  const marked=await callSheet(env,'dailyReminderMarkSent',{keys:due.events.map(item=>item.key)});
+  if(!marked.ok) throw Error(marked.message||'could not mark reminders sent');
+}
+async function onEvent(env,event) {
+  const {source,replyToken} = event;
+  if(event.mode==='standby'||!source||!replyToken) return;
+  const staff=configuredStaff(env);
+  const isText=event.type==='message'&&event.message?.type==='text';
+  const input=isText?event.message.text.trim():'';
+  if(!env.LINE_TEAM_GROUP_ID&&source.type==='group'&&isText&&input==='รหัสกลุ่ม'&&staff.has(source.userId)) return reply(env,replyToken,[text('รหัสกลุ่มสำหรับตั้งค่า Worker\n'+source.groupId)]);
+  if(source.type!=='group'||source.groupId!==env.LINE_TEAM_GROUP_ID) return;
+  if(isText&&input==='ขอสิทธิ์บอต') return reply(env,replyToken,[text('LINE user ID ของบัญชีนี้:\n'+source.userId+'\nส่ง ID นี้ให้เจ้าของร้านเพื่อเปิดสิทธิ์')]);
+  if(!staff.has(source.userId)) return;
+  if(event.type==='message'&&event.message?.type==='image') {
+    try { return await expenseSlipPrompt(env,event); }
+    catch { return reply(env,replyToken,[text('อ่านสลิปไม่สำเร็จ กรุณาส่งรูปใหม่ หรือพิมพ์ ลงบัญชี')]); }
+  }
+  if(event.type==='postback') {
+    try { return await onPostback(env,event); }
+    catch { return reply(env,replyToken,[text('ยังยืนยันผลไม่ได้ กดปุ่มเดิมอีกครั้งเพื่อเช็กผล')]); }
+  }
+  if(!isText) return;
+  if(['วิธีเช็กเรท','วิธีจดยอด','เช็กเรท'].includes(input)) return reply(env,replyToken,[text(help)]);
+  if(input==='แก้วัน') {
+    try { const page=await callSheet(env,'bookingDateList',{offset:0}); if(!page.ok) return reply(env,replyToken,[text(page.message||'ดูรายการจองไม่ได้')]); return dateListPrompt(env,event,page); }
+    catch { return reply(env,replyToken,[text('ดูรายการจองไม่ได้ กรุณาลองอีกครั้ง')]); }
+  }
+  if(input.startsWith('แก้วัน')) return reply(env,replyToken,[text('พิมพ์ แก้วัน แล้วเลือกบิลจากปุ่ม')]);
+  const datePair=/^(\d{1,2}\/\d{1,2}\/\d{4})\s+(\d{1,2}:\d{2})\s+(\d{1,2}\/\d{1,2}\/\d{4})\s+(\d{1,2}:\d{2})(?:\s*\|\s*([^|]{1,120})(?:\s*\|\s*([^|]{1,120}))?)?$/.exec(input);
+  if(datePair) {
+    const command={groupId:source.groupId,userId:source.userId,pickupDate:datePair[1],pickupTime:datePair[2],returnDate:datePair[3],returnTime:datePair[4],pickupLocation:datePair[5]?.trim(),returnLocation:datePair[6]?.trim()||datePair[5]?.trim()};
+    try { const preview=await callSheet(env,'bookingDateSelectedPreview',command); if(!preview.ok) return reply(env,replyToken,[text(preview.message||'แก้วันไม่ได้ กรุณาพิมพ์ แก้วัน แล้วเลือกบิลก่อน')]); command.bookingId=preview.bookingId; return await dateConfirmPrompt(env,event,command,preview); }
+    catch { return reply(env,replyToken,[text('ทำตัวอย่างวันนัดไม่ได้ กรุณาลองใหม่')]); }
+  }
+  if(input==='ลงบัญชี') {
+    try { const flow=await callSheet(env,'flowStart',{id:makeFlowId(),groupId:source.groupId,userId:source.userId}); if(!flow.ok) return reply(env,replyToken,[text(flow.message||'เริ่มแบบฟอร์มไม่ได้')]); return reply(env,replyToken,[await flowMessage(env,event,flow)]); }
+    catch { return reply(env,replyToken,[text('เริ่มแบบฟอร์มไม่ได้ กรุณาลองใหม่')]); }
+  }
+  if(!input.toUpperCase().startsWith('ยกเลิก LN-')) {
+    try { const flow=await callSheet(env,'flowStep',{groupId:source.groupId,userId:source.userId,text:input,eventId:event.webhookEventId}); if(!flow.ok) return reply(env,replyToken,[text(flow.message||'ระบบชีตยังไม่พร้อม')]); if(flow.saved||flow.active) return reply(env,replyToken,[await flowMessage(env,event,flow)]); if(['รับเงิน','จ่ายเงิน'].includes(input)) return reply(env,replyToken,[text('ไม่พบแบบฟอร์มที่กำลังกรอก พิมพ์ ลงบัญชี เพื่อเริ่มใหม่')]); }
+    catch { return reply(env,replyToken,[text('แบบฟอร์มยังเชื่อมชีตไม่ได้ กรุณาลองส่งอีกครั้ง')]); }
+  }
+if(!/^(?:บันทึกเช่า:|ลงบัญชี|เช็กเรท|เช็คเรท|เช็กราคา|เช็คราคา|ยกเลิก)|\s+(?:เรท\s*)?(?:ใน|นอก)(?:\s*ฬ|\s*จุฬา)?\s*(?:\d{1,3}|หนึ่ง)\s*(?:วัน)?(?:\s+(?:ปีเกิด|เกิด)\s*\d{4})?(?:\s+(?:เต็ม|รับเต็ม|มัดจำ(?:\s*40%)?|ค้าง|ยังไม่รับ|(?:รับบางส่วน|รับ)\s*\d+(?:\.\d{1,2})?(?:\s*บาท)?))?$/u.test(input)) return;
+  const parsed=parseCommand(input);
+  if(!parsed) return reply(env,replyToken,[text(help)]);
+  if(parsed.mode==='Q') {
+  try {
+    let flow=await callSheet(env,'flowStart',{id:makeFlowId(),groupId:source.groupId,userId:source.userId});
+    if(!flow.ok) return reply(env,replyToken,[text(flow.message||'เริ่มแบบฟอร์มไม่ได้')]);
+    const steps=['รับเงิน','ค่าเช่า','เช่าใหม่',parsed.input];
+    const receiptMap={'เต็ม':'รับเต็ม','รับเต็ม':'รับเต็ม','มัดจำ':'มัดจำ 40%','มัดจำ 40%':'มัดจำ 40%','ค้าง':'ยังไม่รับ','ยังไม่รับ':'ยังไม่รับ','รับบางส่วน':'รับบางส่วน'};
+    const receipt=receiptMap[parsed.payment];
+    if(receipt) { steps.push(receipt); if(parsed.paymentAmount!==null) steps.push(String(parsed.paymentAmount)); }
+    for(let i=0;i<steps.length;i++) {
+      flow=await callSheet(env,'flowStep',{groupId:source.groupId,userId:source.userId,text:steps[i],eventId:String(event.webhookEventId)+':rental:'+i});
+      if(!flow.ok) return reply(env,replyToken,[text(flow.message||'ระบบบัญชีบันทึกรายการไม่ได้')]);
+    }
+    return reply(env,replyToken,[await flowMessage(env,event,flow)]);
+  } catch(e) { return reply(env,replyToken,[text('ลงรายการเช่าไม่ได้ กรุณาพิมพ์ “ลงบัญชี” เพื่อเริ่มใหม่')]); }
+}
+const command={...parsed,id:event.webhookEventId};
+  try {
+    const preview=await callSheet(env,'preview',command);
+    if(!preview.ok) return await reply(env,replyToken,[text(preview.message||'ระบบชีตยังไม่พร้อม')]);
+    return await createPrompt(env,event,command,preview);
+  } catch { return reply(env,replyToken,[text('เปิดตัวอย่างยอดไม่ได้ กรุณาลองใหม่')]); }
+}
+export default {
+  async fetch(request,env,ctx) {
+    if(request.method!=='POST'||new URL(request.url).pathname!=='/line') return new Response('Not found',{status:404});
+    if(!env.LINE_CHANNEL_SECRET||!env.LINE_SHEETS_SECRET||!env.LINE_ACCESS_TOKEN) return new Response('Not configured',{status:503});
+    const bytes=await request.arrayBuffer();
+    if(bytes.byteLength>512*1024) return new Response('Request too large',{status:413});
+    if(!await isSigned(env.LINE_CHANNEL_SECRET,request.headers.get('x-line-signature'),bytes)) return new Response('Unauthorized',{status:401});
+    let payload;
+    try {payload=JSON.parse(new TextDecoder().decode(bytes));} catch {return new Response('Invalid request',{status:400});}
+    if(!Array.isArray(payload?.events)) return new Response('Invalid request',{status:400});
+    ctx.waitUntil(Promise.allSettled(payload.events.map(event=>onEvent(env,event))));
+    return new Response('OK');
+  },
+  async scheduled(controller,env,ctx) {
+    ctx.waitUntil(sendDailyDigest(env).catch(error=>console.error('daily digest failed',error?.message||'unknown')));
+  }
+};
