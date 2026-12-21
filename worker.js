@@ -1,5 +1,5 @@
 const encoder = new TextEncoder();
-const help = 'รายจ่าย: ส่งสลิป → เลือกหมวด → ตรวจยอด → บันทึกหรือยกเลิก\nรับเงิน/รายการไม่มีสลิป: พิมพ์ ลงบัญชี\nบันทึกเช่า: 930 สีเงิน ใน ฬ 3 วัน ปีเกิด 2543 มัดจำ 40%\nหรือ ลงบัญชี M10 นอกจุฬา 1 วัน ปีเกิด 2551 มัดจำ\nข้อมูลครบแล้วกดปุ่ม บันทึกยอด\nแก้วัน: พิมพ์ แก้วัน แล้วเลือกบิล\nตัวอย่างวัน/เวลา/สถานที่: 20/12/2569 10:00 22/12/2569 18:00 | สยาม\nยกเลิกยอด: ยกเลิก LN-…';
+const help = 'รายจ่าย: ส่งสลิป → เลือกหมวด → ตรวจยอด → บันทึกหรือยกเลิก\nสรุปบัญชี: พิมพ์ สรุปบัญชี เพื่อดูวันนี้และเดือนนี้\nรับเงิน/รายการไม่มีสลิป: พิมพ์ ลงบัญชี\nบันทึกเช่า: 930 สีเงิน ใน ฬ 3 วัน ปีเกิด 2543 มัดจำ 40%\nหรือ ลงบัญชี M10 นอกจุฬา 1 วัน ปีเกิด 2551 มัดจำ\nข้อมูลครบแล้วกดปุ่ม บันทึกยอด\nแก้วัน: พิมพ์ แก้วัน แล้วเลือกบิล\nตัวอย่างวัน/เวลา/สถานที่: 20/12/2569 10:00 22/12/2569 18:00 | สยาม\nยกเลิกยอด: ยกเลิก LN-…';
 const text = value => ({type:'text',text:value});
 function parseCommand(value) {
   const input=value.trim().normalize('NFKC').replace(/\u0e4d\u0e32/g,'\u0e33').replace(/^(?:บันทึกเช่า:|ลงบัญชี|เช็กเรท|เช็คเรท|เช็กราคา|เช็คราคา)\s*/u,'');
@@ -99,6 +99,14 @@ async function slipAction(env,event,id,category,expires,intent,purpose,buttonLab
   if (data.length>300) throw Error('slip action exceeds LINE limit');
   return {type:'postback',label:String(buttonLabel||category||'ยืนยัน').slice(0,20),data,displayText:String(buttonLabel||category||'ยืนยัน')};
 }
+async function slipCategoryPrompt(env,event,id,cents,expires) {
+  const actions=await Promise.all([
+    ...slipExpenseCategories.map(category=>slipAction(env,event,id,category,expires,'e','slip-choice')),
+    slipAction(env,event,id,'',expires,'u','slip-edit-start','แก้ยอด')
+  ]);
+  return {type:'text',text:'อ่านยอดได้ '+money(cents)+'\nเลือกหมวดรายจ่าย หรือกดแก้ยอด:',quickReply:{items:actions.map(action=>({type:'action',action}))}};
+}
+
 async function expenseSlipPrompt(env,event) {
   if (!env.VISION_API_KEY) return reply(env,event.replyToken,[text('OCR ยังไม่ได้ตั้งค่า กรุณาพิมพ์ ลงบัญชี เพื่อกรอกเอง')]);
   const reserve=await callSheet(env,'ocrReserve',{eventId:event.webhookEventId});
@@ -121,9 +129,7 @@ async function expenseSlipPrompt(env,event) {
   const note=parseSlipNote(ocrText);
   const prepared=await callSheet(env,'slipPrepare',{id,groupId:event.source.groupId,userId:event.source.userId,cents,note});
   if (!prepared.ok) return reply(env,event.replyToken,[text(prepared.message||'เตรียมรายการสลิปไม่ได้ กรุณาลองใหม่')]);
-  const expires=Date.now()+10*60*1000;
-  const items=await Promise.all(slipExpenseCategories.map(async category=>({type:'action',action:await slipAction(env,event,id,category,expires,'e','slip-choice')})));
-  return reply(env,event.replyToken,[{type:'text',text:'อ่านยอดได้ '+money(cents)+'\nเลือกหมวดรายจ่าย:',quickReply:{items}}]);
+  return reply(env,event.replyToken,[await slipCategoryPrompt(env,event,id,cents,prepared.expires)]);
 }
 
 const configuredStaff = env => new Set((env.LINE_STAFF_IDS||'').split(',').map(value=>value.trim()).filter(Boolean));
@@ -248,6 +254,15 @@ async function onPostback(env,event) {
     if(!result.ok) return reply(env,event.replyToken,[text(result.message||'แก้วันนัดไม่ได้')]);
     return reply(env,event.replyToken,[text((result.message||'บันทึกวันนัดแล้ว')+'\n'+result.gear+'\nรับ '+result.pickup+' @ '+(result.pickupLocation||'ไม่ระบุที่')+'\nคืน '+result.return+' @ '+(result.returnLocation||'ไม่ระบุที่'))]);
   }
+  if(intent==='u') {
+    if(!await isSigned(env.LINE_SHEETS_SECRET,fromUrl(sig),encoder.encode('slip-edit-start|'+binding))) return reply(env,event.replyToken,[text('ปุ่มแก้ยอดไม่ถูกต้อง ส่งสลิปใหม่')]);
+    let values; try { values=JSON.parse(new TextDecoder().decode(base64ToBytes(fromUrl(payload)))); } catch { return reply(env,event.replyToken,[text('รายการสลิปหมดอายุ ส่งสลิปใหม่')]); }
+    const [id,,expires]=values;
+    if(Date.now()>expires) return reply(env,event.replyToken,[text('รายการหมดเวลา ส่งสลิปใหม่')]);
+    const result=await callSheet(env,'slipEditStart',{id,groupId:event.source.groupId,userId:event.source.userId});
+    if(!result.ok) return reply(env,event.replyToken,[text(result.message||'เริ่มแก้ยอดไม่ได้ ส่งสลิปใหม่')]);
+    return reply(env,event.replyToken,[text('พิมพ์ยอดที่ถูกต้องเป็นบาท เช่น 30 หรือ 30.50\nพิมพ์ ยกเลิกแก้ยอด หากไม่ต้องการแก้')]);
+  }
   if(intent==='e') {
     if(!await isSigned(env.LINE_SHEETS_SECRET,fromUrl(sig),encoder.encode('slip-choice|'+binding))) return reply(env,event.replyToken,[text('ปุ่มเลือกหมวดไม่ถูกต้อง ส่งสลิปใหม่')]);
     let values; try { values=JSON.parse(new TextDecoder().decode(base64ToBytes(fromUrl(payload)))); } catch { return reply(env,event.replyToken,[text('ปุ่มหมดอายุ ส่งสลิปใหม่')]); }
@@ -288,6 +303,13 @@ async function onPostback(env,event) {
   const status = result.voided ? (result.duplicate?'ยกเลิกไว้แล้ว':'ยกเลิกแล้ว') : (result.duplicate?'เคยลงยอดนี้แล้ว':'บันทึกยอดและบิลจองแล้ว');
   return reply(env,event.replyToken,[text(status+' · '+money(result.amount)+'\nรหัสรายการ '+result.id+(result.voided?'':'\nพิมพ์ แก้วัน เพื่อใส่วันนัด'))]);
 }
+function accountingSummaryMessage(result) {
+  const render=(value)=>'รับ '+money(value.incomeCents)+' · จ่าย '+money(value.expenseCents)+' · สุทธิ '+money(value.netCents);
+  const top=Array.isArray(result.month?.topExpenses)?result.month.topExpenses:[];
+  const expenseLines=top.length?top.map(item=>'• '+item.category+' · '+money(item.cents)).join('\n'):'• ยังไม่มีรายจ่ายที่บันทึกครบ';
+  return text('สรุปบัญชี\nวันนี้ '+(result.today?.date||'')+'\n'+render(result.today||{})+'\n\nเดือนนี้ '+(result.month?.label||'')+'\n'+render(result.month||{})+'\nหมวดรายจ่ายสูงสุด\n'+expenseLines);
+}
+
 async function sendDailyDigest(env) {
   if(!env.LINE_TEAM_GROUP_ID||!env.LINE_ACCESS_TOKEN) throw Error('reminder target not configured');
   const due=await callSheet(env,'dailyReminderDue',{});
@@ -319,6 +341,23 @@ async function onEvent(env,event) {
     catch { return reply(env,replyToken,[text('ยังยืนยันผลไม่ได้ กดปุ่มเดิมอีกครั้งเพื่อเช็กผล')]); }
   }
   if(!isText) return;
+  if(input==='ยกเลิกแก้ยอด') {
+    try { const result=await callSheet(env,'slipEditCancel',{groupId:source.groupId,userId:source.userId}); return reply(env,replyToken,[text(result.ok?'ยกเลิกการแก้ยอดแล้ว':'ไม่พบรายการที่กำลังแก้ยอด')]); }
+    catch { return reply(env,replyToken,[text('ยกเลิกการแก้ยอดไม่ได้ กรุณาลองใหม่')]); }
+  }
+  if(/^(?:\d{1,7})(?:\.\d{1,2})?\s*(?:บาท)?$/u.test(input)) {
+    const numeric=Number(input.replace(/\s*บาท$/u,''));
+    const cents=Math.round(numeric*100);
+    try {
+      const result=await callSheet(env,'slipAmountUpdate',{groupId:source.groupId,userId:source.userId,cents});
+      if(result.updated) return reply(env,replyToken,[await slipCategoryPrompt(env,event,result.id,result.cents,result.expires)]);
+      if(result.expired) return reply(env,replyToken,[text('รายการสลิปหมดเวลา ส่งสลิปใหม่เพื่อแก้ยอด')]);
+    } catch { return reply(env,replyToken,[text('แก้ยอดไม่ได้ กรุณาส่งสลิปใหม่')]); }
+  }
+  if(['สรุปบัญชี','สรุปยอด','สรุปวันนี้','สรุปเดือนนี้'].includes(input)) {
+    try { const result=await callSheet(env,'dailyReminderSummary',{}); if(!result.ok) return reply(env,replyToken,[text(result.message||'อ่านสรุปบัญชีไม่ได้')]); return reply(env,replyToken,[accountingSummaryMessage(result)]); }
+    catch { return reply(env,replyToken,[text('อ่านสรุปบัญชีไม่ได้ กรุณาลองใหม่')]); }
+  }
   if(['วิธีเช็กเรท','วิธีจดยอด','เช็กเรท'].includes(input)) return reply(env,replyToken,[text(help)]);
   if(input==='แก้วัน') {
     try { const page=await callSheet(env,'bookingDateList',{offset:0}); if(!page.ok) return reply(env,replyToken,[text(page.message||'ดูรายการจองไม่ได้')]); return dateListPrompt(env,event,page); }
