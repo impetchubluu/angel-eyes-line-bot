@@ -8,7 +8,7 @@ function parseCommand(value) {
   const quote=/^(.{1,70}?)\s+(ใน|นอก)(?:\s*ฬ|\s*จุฬา)?\s*(\d{1,3}|หนึ่ง)\s*(?:วัน)?(?:\s+(?:ปีเกิด|เกิด)\s*(\d{4}))?(?:\s+(?:(เต็ม|รับเต็ม|มัดจำ(?:\s*40%)?|ค้าง|ยังไม่รับ)|(?:รับบางส่วน|รับ)\s*(\d+(?:\.\d{1,2})?)(?:\s*บาท)?))?$/u.exec(input);
   if(!quote||Number(quote[3])<1||Number(quote[3])>36) return null;
   const payment=quote[5]||(quote[6]?'รับบางส่วน':null);
-  const accountingInput=input.replace(/\s+(?:เต็ม|รับเต็ม|มัดจำ(?:\s*40%)?|ค้าง|ยังไม่รับ|(?:รับบางส่วน|รับ)\s*\d+(?:\.\d{1,2})?\s*(?:บาท)?)$/u,'').trim();
+  const accountingInput=input.replace(/\s+(?:เต็ม|รับเต็ม|มัดจำ(?:\s*40%)?|ค้าง|ยังไม่รับ|(?:รับบางส่วน|รับ)\s*\d+(?:\.\d{1,2})?\s*(?:บาท)?)$/u,'').trim().replace(/^mini\s*12(?=\s+(?:ใน|นอก))/i,'Fujifilm Instax Mini 12');
   return {mode:'Q',gear:quote[1].trim(),tier:quote[2]==='ใน'?0:1,days:quote[3]==='หนึ่ง'?1:Number(quote[3]),birthYear:quote[4]?Number(quote[4]):null,payment,paymentAmount:quote[6]?Number(quote[6]):null,input:accountingInput};
 }
 const bytesToBase64 = bytes => btoa(String.fromCharCode(...new Uint8Array(bytes)));
@@ -374,12 +374,14 @@ async function onEvent(env,event) {
     try { const flow=await callSheet(env,'flowStart',{id:makeFlowId(),groupId:source.groupId,userId:source.userId}); if(!flow.ok) return reply(env,replyToken,[text(flow.message||'เริ่มแบบฟอร์มไม่ได้')]); return reply(env,replyToken,[await flowMessage(env,event,flow)]); }
     catch { return reply(env,replyToken,[text('เริ่มแบบฟอร์มไม่ได้ กรุณาลองใหม่')]); }
   }
-  if(!input.toUpperCase().startsWith('ยกเลิก LN-')) {
+  const mini12Only = /^mini\s*12$/i.test(input);
+  // A complete rental shortcut must not be consumed by an unfinished form.
+  if(!input.toUpperCase().startsWith('ยกเลิก LN-') && !mini12Only && parseCommand(input)?.mode !== 'Q') {
     try { const flow=await callSheet(env,'flowStep',{groupId:source.groupId,userId:source.userId,text:input,eventId:event.webhookEventId}); if(!flow.ok) return reply(env,replyToken,[text(flow.message||'ระบบชีตยังไม่พร้อม')]); if(flow.saved||flow.active) return reply(env,replyToken,[await flowMessage(env,event,flow)]); if(['รับเงิน','จ่ายเงิน'].includes(input)) return reply(env,replyToken,[text('ไม่พบแบบฟอร์มที่กำลังกรอก พิมพ์ ลงบัญชี เพื่อเริ่มใหม่')]); }
     catch { return reply(env,replyToken,[text('แบบฟอร์มยังเชื่อมชีตไม่ได้ กรุณาลองส่งอีกครั้ง')]); }
   }
-if(!/^(?:บันทึกเช่า:|ลงบัญชี|เช็กเรท|เช็คเรท|เช็กราคา|เช็คราคา|ยกเลิก)|\s+(?:เรท\s*)?(?:ใน|นอก)(?:\s*ฬ|\s*จุฬา)?\s*(?:\d{1,3}|หนึ่ง)\s*(?:วัน)?(?:\s+(?:ปีเกิด|เกิด)\s*\d{4})?(?:\s+(?:เต็ม|รับเต็ม|มัดจำ(?:\s*40%)?|ค้าง|ยังไม่รับ|(?:รับบางส่วน|รับ)\s*\d+(?:\.\d{1,2})?(?:\s*บาท)?))?$/u.test(input)) return;
-  const parsed=parseCommand(input);
+if(!mini12Only && !/^(?:บันทึกเช่า:|ลงบัญชี|เช็กเรท|เช็คเรท|เช็กราคา|เช็คราคา|ยกเลิก)|\s+(?:เรท\s*)?(?:ใน|นอก)(?:\s*ฬ|\s*จุฬา)?\s*(?:\d{1,3}|หนึ่ง)\s*(?:วัน)?(?:\s+(?:ปีเกิด|เกิด)\s*\d{4})?(?:\s+(?:เต็ม|รับเต็ม|มัดจำ(?:\s*40%)?|ค้าง|ยังไม่รับ|(?:รับบางส่วน|รับ)\s*\d+(?:\.\d{1,2})?(?:\s*บาท)?))?$/u.test(input)) return;
+  const parsed=mini12Only ? {mode:'Q',input:'Fujifilm Instax Mini 12',payment:null,paymentAmount:null} : parseCommand(input);
   if(!parsed) return reply(env,replyToken,[text(help)]);
   if(parsed.mode==='Q') {
   try {
