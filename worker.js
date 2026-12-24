@@ -1,5 +1,5 @@
 const encoder = new TextEncoder();
-const help = 'รายจ่าย: ส่งสลิป → เลือกหมวด → ตรวจยอด → บันทึกหรือยกเลิก\nสรุปบัญชี: พิมพ์ สรุปบัญชี เพื่อดูวันนี้และเดือนนี้\nรับเงิน/รายการไม่มีสลิป: พิมพ์ ลงบัญชี\nบันทึกเช่า: 930 สีเงิน ใน ฬ 3 วัน ปีเกิด 2543 มัดจำ 40%\nหรือ ลงบัญชี M10 นอกจุฬา 1 วัน ปีเกิด 2551 มัดจำ\nข้อมูลครบแล้วกดปุ่ม บันทึกยอด\nแก้วัน: พิมพ์ แก้วัน แล้วเลือกบิล\nตัวอย่างวัน/เวลา/สถานที่: 20/12/2569 10:00 22/12/2569 18:00 | สยาม\nยกเลิกยอด: ยกเลิก LN-…';
+const help = 'รายจ่าย: ส่งสลิป → เลือกหมวด → ตรวจยอด → บันทึกหรือยกเลิก\nสรุปบัญชี: พิมพ์ สรุปบัญชี เพื่อดูวันนี้ เดือนนี้ และยอดสะสม\nรับเงิน/รายการไม่มีสลิป: พิมพ์ ลงบัญชี\nบันทึกเช่า: 930 สีเงิน ใน ฬ 3 วัน ปีเกิด 2543\nหรือ mini12 ใน ฬ 1 วัน ปีเกิด 2551\nข้อมูลครบแล้วกดปุ่ม บันทึกยอดเต็มครั้งเดียว\nแก้วัน: พิมพ์ แก้วัน แล้วเลือกบิล\nตัวอย่างวัน/เวลา/สถานที่: 20/12/2569 10:00 22/12/2569 18:00 | สยาม\nยกเลิกยอด: ยกเลิก LN-…';
 const text = value => ({type:'text',text:value});
 function parseCommand(value) {
   const input=value.trim().normalize('NFKC').replace(/\u0e4d\u0e32/g,'\u0e33').replace(/^(?:บันทึกเช่า:|ลงบัญชี|เช็กเรท|เช็คเรท|เช็กราคา|เช็คราคา)\s*/u,'');
@@ -146,7 +146,7 @@ async function flowMessage(env,event,result) {
   if (result.saved) {
     const lines=[result.rentAmount?'บันทึกรายการและบิลจองแล้ว':'บันทึกลงจดยอดแล้ว',result.category]; if(result.rentAmount) lines.push('บิลจอง · รอนัดวัน');
     if (result.rentAmount) lines.push('ค่าเช่าเต็ม '+money(result.rentAmount));
-    if (result.cashAmount) lines.push((result.sign>0?'รับเงินจริง ':'จ่ายเงินจริง ')+money(result.cashAmount)+(result.method?' · '+result.method:''));
+    if (result.cashAmount) lines.push((result.rentAmount?'ยอดลงบัญชี ':result.sign>0?'รับเงินจริง ':'จ่ายเงินจริง ')+money(result.cashAmount)+(result.method?' · '+result.method:''));
     else lines.push(result.rentAmount?'ยังไม่ลงเงินเข้าในจดยอด':'ยังไม่มีเงินเข้า/ออกวันนี้');
     if (result.rentalId) lines.push('รหัสรายการเช่า '+result.rentalId);
     return {type:'text',text:lines.join('\n')};
@@ -307,7 +307,7 @@ function accountingSummaryMessage(result) {
   const render=(value)=>'รับ '+money(value.incomeCents)+' · จ่าย '+money(value.expenseCents)+' · สุทธิ '+money(value.netCents);
   const top=Array.isArray(result.month?.topExpenses)?result.month.topExpenses:[];
   const expenseLines=top.length?top.map(item=>'• '+item.category+' · '+money(item.cents)).join('\n'):'• ยังไม่มีรายจ่ายที่บันทึกครบ';
-  return text('สรุปบัญชี\nวันนี้ '+(result.today?.date||'')+'\n'+render(result.today||{})+'\n\nเดือนนี้ '+(result.month?.label||'')+'\n'+render(result.month||{})+'\nหมวดรายจ่ายสูงสุด\n'+expenseLines);
+  return text('สรุปบัญชี\nวันนี้ '+(result.today?.date||'')+'\n'+render(result.today||{})+'\n\nเดือนนี้ '+(result.month?.label||'')+'\n'+render(result.month||{})+(result.total?'\n\nยอดสะสมทั้งหมด\n'+render(result.total):'')+'\n\nหมวดรายจ่ายสูงสุดเดือนนี้\n'+expenseLines);
 }
 
 async function sendDailyDigest(env) {
@@ -388,9 +388,7 @@ if(!mini12Only && !/^(?:บันทึกเช่า:|ลงบัญชี|�
     let flow=await callSheet(env,'flowStart',{id:makeFlowId(),groupId:source.groupId,userId:source.userId});
     if(!flow.ok) return reply(env,replyToken,[text(flow.message||'เริ่มแบบฟอร์มไม่ได้')]);
     const steps=['รับเงิน','ค่าเช่า','เช่าใหม่',parsed.input];
-    const receiptMap={'เต็ม':'รับเต็ม','รับเต็ม':'รับเต็ม','มัดจำ':'มัดจำ 40%','มัดจำ 40%':'มัดจำ 40%','ค้าง':'ยังไม่รับ','ยังไม่รับ':'ยังไม่รับ','รับบางส่วน':'รับบางส่วน'};
-    const receipt=receiptMap[parsed.payment];
-    if(receipt) { steps.push(receipt); if(parsed.paymentAmount!==null) steps.push(String(parsed.paymentAmount)); }
+    // Record the full rental amount after confirmation; legacy payment suffixes are ignored.
     for(let i=0;i<steps.length;i++) {
       flow=await callSheet(env,'flowStep',{groupId:source.groupId,userId:source.userId,text:steps[i],eventId:String(event.webhookEventId)+':rental:'+i});
       if(!flow.ok) return reply(env,replyToken,[text(flow.message||'ระบบบัญชีบันทึกรายการไม่ได้')]);
