@@ -60,6 +60,22 @@ function diagnoseSlipAmount(ocrText) {
     if(label&&other&&other.index>label.index+label[0].length&&/\d/.test(line.slice(label.index+label[0].length,other.index))) return [line.slice(0,other.index).trim(),line.slice(other.index).trim()];
     return [line];
   });
+  function labeledValues(line) {
+    const all=amountValuesFromLine(line);
+    const distinct=[...new Set(all)];
+    if(distinct.length<=1) return distinct;
+    const marked=new Set();
+    for(const match of line.matchAll(amountToken)) for(const cents of amountValuesFromLine(match[0])) marked.add(cents);
+    // Prefer an actual currency-marked amount to unrelated bare digits. Never choose between two marked amounts.
+    if(marked.size) return [...marked];
+    const moneyDecimals=new Set();
+    for(const match of line.matchAll(/(?<![\d.])(?:\d{1,3}(?:,\d{3})+|\d{1,9})\.\d{2}(?![\d.])/g)) {
+      for(const cents of amountValuesFromLine(match[0])) moneyDecimals.add(cents);
+    }
+    // Without a currency marker only prefer a single explicit two-decimal amount if it is the first number after the label.
+    if(moneyDecimals.size===1&&moneyDecimals.has(all[0])&&/^\s*(?:[:：]\s*)?(?:\d{1,3}(?:,\d{3})+|\d{1,9})\.\d{2}(?![\d.])/.test(line)) return [...moneyDecimals];
+    return distinct;
+  }
   const excluded=new Set();
   for(let i=0;i<lines.length;i++) {
     if(!nonAmount.test(lines[i])) continue;
@@ -74,11 +90,11 @@ function diagnoseSlipAmount(ocrText) {
     let tail=lines[i].slice(match.index+match[0].length).trim();
     // Do not treat reference numbers or timestamps as additional amount candidates.
     const meta=tail.search(metadata); if(meta>=0) tail=tail.slice(0,meta);
-    let found=dateTime.test(tail)?[]:amountValuesFromLine(tail);
+    let found=dateTime.test(tail)?[]:labeledValues(tail);
     for(let j=i+1;!found.length&&j<Math.min(lines.length,i+3);j++) {
       if(labels.test(lines[j])||nonAmount.test(lines[j])) break;
       if(excluded.has(j)||metadata.test(lines[j])||dateTime.test(lines[j])) continue;
-      found=amountValuesFromLine(lines[j]);
+      found=labeledValues(lines[j]);
     }
     if(found.length) { source='label'; for(const cents of found) values.add(cents); }
   }
@@ -154,7 +170,8 @@ async function expenseSlipPrompt(env,event) {
     return reply(env,event.replyToken,[text('OCR ไม่พบข้อความในรูป กรุณาส่งสลิปต้นฉบับที่เห็นยอด หรือพิมพ์ ลงบัญชี เพื่อกรอกเอง')]);
   }
   const slipOcr=diagnoseSlipAmount(ocrText);
-  console.log('slip_ocr_diagnostic',JSON.stringify(slipOcr));
+  const {amountCents:_,...safeDiagnostic}=slipOcr;
+  console.log('slip_ocr_diagnostic',JSON.stringify({...safeDiagnostic,hasAmount:!!slipOcr.amountCents}));
   const cents=slipOcr.amountCents;
   if (!cents) return reply(env,event.replyToken,[text('ยังอ่านยอดจากสลิปได้ไม่ชัด กรุณาส่งรูปใหม่ให้เห็นยอดเต็ม หรือพิมพ์ ลงบัญชี แล้วเลือก จ่ายเงิน')]);
   const id=/^[0-9A-HJKMNP-TV-Z]{26}$/.test(String(event.webhookEventId||''))?event.webhookEventId:makeFlowId();
