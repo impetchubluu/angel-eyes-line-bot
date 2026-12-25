@@ -45,9 +45,11 @@ export async function handleForm(request,env,{staff,callSheet,transactionId}) {
   const phase=phases[url.pathname];
   if (!phase||request.method!=='POST') return new Response('Not found',{status:404});
   if (request.headers.get('Origin')!==url.origin) return formRejected('กรุณาเปิดฟอร์มจาก LINE',403);
+  let stage='verify';
   try {
     const userId=await verifiedStaff(env,request,staff);
     if (!userId) return formRejected('บัญชีนี้ยังไม่มีสิทธิ์ลงยอด กรุณาใช้บัญชีทีมร้าน',403);
+    stage='parse';
     const bodyText=await request.text();
     if (bodyText.length>2400) return formRejected('ข้อมูลในฟอร์มยาวเกินไป',413);
     let body;
@@ -55,6 +57,7 @@ export async function handleForm(request,env,{staff,callSheet,transactionId}) {
     if (!body||typeof body!=='object'||Array.isArray(body)) return formRejected('ข้อมูลในฟอร์มอ่านไม่ได้');
     const command={groupId:env.LINE_TEAM_GROUP_ID,userId};
     if (phase==='formQuote') Object.assign(command,{gear:body.gear,tier:body.tier,days:body.days});
+    stage='sheet';
     if (phase==='formOptions'||phase==='formQuote') return formJson(await callSheet(env,phase,command));
     if (!/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(body.requestId||'')) return formRejected('รหัสฟอร์มไม่ถูกต้อง');
     command.id=await transactionId(env,userId,body.requestId);
@@ -69,7 +72,8 @@ export async function handleForm(request,env,{staff,callSheet,transactionId}) {
     }
     const result=await callSheet(env,'formStatus',{id:command.id,groupId:command.groupId,userId});
     return result.saved&&result.outcome==='committed'?formJson(result):formUnknown();
-  } catch {
+  } catch (error) {
+    console.error('form_request_failure',phase,stage,error?.name||'Error');
     if (phase==='formSubmit') return formUnknown();
     return formJson({ok:false,message:'ยังเชื่อม LINE หรือชีตไม่ได้ กรุณาลองใหม่'},503);
   }
