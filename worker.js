@@ -1,3 +1,5 @@
+import { handleForm, formAction } from './form-worker.mjs';
+
 const encoder = new TextEncoder();
 const help = 'รายจ่าย: ส่งสลิป → เลือกหมวด → ตรวจยอด → บันทึกหรือยกเลิก\nสรุปบัญชี: พิมพ์ สรุปบัญชี เพื่อดูวันนี้ เดือนนี้ และยอดสะสม\nรับเงิน/รายการไม่มีสลิป: พิมพ์ ลงบัญชี\nบันทึกเช่า: 930 สีเงิน ใน ฬ 3 วัน ปีเกิด 2543\nหรือ mini12 ใน ฬ 1 วัน ปีเกิด 2551\nข้อมูลครบแล้วกดปุ่ม บันทึกยอดเต็มครั้งเดียว\nแก้วัน: พิมพ์ แก้วัน แล้วเลือกบิล\nตัวอย่างวัน/เวลา/สถานที่: 20/12/2569 10:00 22/12/2569 18:00 | สยาม\nยกเลิกยอด: ยกเลิก LN-…';
 const text = value => ({type:'text',text:value});
@@ -404,6 +406,12 @@ async function onEvent(env,event) {
     try { const preview=await callSheet(env,'bookingDateSelectedPreview',command); if(!preview.ok) return reply(env,replyToken,[text(preview.message||'แก้วันไม่ได้ กรุณาพิมพ์ แก้วัน แล้วเลือกบิลก่อน')]); command.bookingId=preview.bookingId; return await dateConfirmPrompt(env,event,command,preview); }
     catch { return reply(env,replyToken,[text('ทำตัวอย่างวันนัดไม่ได้ กรุณาลองใหม่')]); }
   }
+  if (input==='ลงยอด') {
+    const action=formAction(env);
+    if (!action) return reply(env,replyToken,[text('ฟอร์มลงยอดยังไม่เปิดใช้งาน พิมพ์ ลงบัญชี ได้ตามเดิม')]);
+    return reply(env,replyToken,[{type:'template',altText:'เปิดฟอร์มลงยอด Angel Eyes',
+      template:{type:'buttons',text:'ลงค่าเช่า รายรับ หรือรายจ่ายในฟอร์มเดียว',actions:[action]}}]);
+  }
   if(input==='ลงบัญชี') {
     try { const flow=await callSheet(env,'flowStart',{id:flowIdFor(event),groupId:source.groupId,userId:source.userId}); if(!flow.ok) return reply(env,replyToken,[text(flow.message||'เริ่มแบบฟอร์มไม่ได้')]); return reply(env,replyToken,[await flowMessage(env,event,flow)]); }
     catch { return reply(env,replyToken,[text('เริ่มแบบฟอร์มไม่ได้ กรุณาลองใหม่')]); }
@@ -437,8 +445,15 @@ const command={...parsed,id:event.webhookEventId};
     return await createPrompt(env,event,command,preview);
   } catch { return reply(env,replyToken,[text('เปิดตัวอย่างยอดไม่ได้ กรุณาลองใหม่')]); }
 }
+async function formTransactionId(env,userId,requestId) {
+  const signature=await sign(env.LINE_SHEETS_SECRET,'ledger-form|'+userId+'|'+requestId);
+  return Array.from(base64ToBytes(fromUrl(signature)),byte=>byte.toString(16).padStart(2,'0')).join('').slice(0,26).toUpperCase();
+}
+
 export default {
   async fetch(request,env,ctx) {
+    const path=new URL(request.url).pathname;
+    if (path==='/form'||path.startsWith('/form/')) return handleForm(request,env,{staff:configuredStaff(env),callSheet,transactionId:formTransactionId});
     if(request.method!=='POST'||new URL(request.url).pathname!=='/line') return new Response('Not found',{status:404});
     if(!env.LINE_CHANNEL_SECRET||!env.LINE_SHEETS_SECRET||!env.LINE_ACCESS_TOKEN) return new Response('Not configured',{status:503});
     const bytes=await request.arrayBuffer();
@@ -454,3 +469,4 @@ export default {
     ctx.waitUntil(sendDailyDigest(env).catch(error=>console.error('daily digest failed',error?.message||'unknown')));
   }
 };
+
