@@ -115,7 +115,7 @@ function diagnoseSlipAmount(ocrText) {
     }
     if(values.size) source=labelsFound?'label-decimal':'decimal';
   }
-  return {amountCents:values.size===1?[...values][0]:null,textLength:sourceText.length,labelsFound,candidateCount:values.size,source};
+  return {amountCents:values.size===1?[...values][0]:null,textLength:sourceText.length,labelsFound,candidateCount:values.size,source,candidates:[...values]};
 }
 function parseSlipAmount(ocrText) { return diagnoseSlipAmount(ocrText).amountCents; }
 function slipLayoutRows(visionPage) {
@@ -154,34 +154,58 @@ function slipLayoutRows(visionPage) {
 function diagnoseSlipVision(visionPage,ocrText) {
   const raw=diagnoseSlipAmount(ocrText);
   const rows=slipLayoutRows(visionPage);
-  if(!rows.length) return {...raw,layoutRows:0,layoutCandidates:0};
-  const amountLabel=/^\s*(?:จำนวน(?:เงิน)?(?:ที่โอน|ที่ชำระ)?|ยอด(?:เงิน|โอน|ชำระ|รวม)?|ยอดที่โอน|transfer\s+amount|amount|total)\s*[:：]?\s*/i;
+  const normalizeRow=value=>normalizeThaiDigits(value).replace(/([\u0e00-\u0e7f])\s+(?=[\u0e00-\u0e7f])/g,'$1').replace(/\u0e4d\u0e32/g,'\u0e33').replace(/(\d)\s*([.,])\s*(?=\d)/g,'$1$2').trim();
+  const amountLabel=/(?:จำนวนเงิน(?:ที่โอน|ที่ชำระ)?|ยอด(?:เงิน|โอน|ชำระ|รวม)|ยอดที่โอน|transfer\s+amount|\bamount\b|^\s*จำนวน|^\s*ยอด|^\s*total)\s*[:：]?\s*/i;
   const exclude=/คงเหลือ|ในบัญชี|ก่อนโอน|หลังโอน|balance|ค่าธรรมเนียม|ค่าบริการ|fee/i;
+  const metadata=/วันที่|เวลา|เลขที่|หมายเลข|อ้างอิง|รหัส|biller|reference|account/i;
+  const dateTime=/\d{1,2}[\/-]\d{1,2}[\/-]\d{2,4}|\d{1,2}:\d{2}|\d{1,2}\.\d{1,2}\.\d{2,4}/;
   const valueOnly=/^\s*(?:฿\s*|THB\s*)?\d{1,9}(?:,\d{3})*(?:\.\d{1,2})?\s*(?:บาท|THB|฿)?\s*$/i;
-  const layoutCandidates=new Set();let layoutConflict=false;
+  const decimalValues=value=>{
+    const values=new Set();
+    for(const match of value.matchAll(/(?<![\d.])(?:\d{1,3}(?:,\d{3})+|\d{1,9})\.\d{2}(?![\d.])/g)) for(const cents of amountValuesFromLine(match[0])) values.add(cents);
+    return values;
+  };
+  const layoutCandidates=new Set();let layoutConflict=false,layoutLabelRows=0;
   for(let i=0;i<rows.length;i++) {
-    const row=rows[i],line=normalizeThaiDigits(row.text).replace(/(\d)\s*([.,])\s*(?=\d)/g,'$1$2'),match=amountLabel.exec(line);
+    const row=rows[i],line=normalizeRow(row.text),match=amountLabel.exec(line);
     if(!match||exclude.test(line)) continue;
-    let input=line;
-    // K PLUS often places the value directly below its amount label. SCB usually places it on the same row.
-    if(!line.slice(match[0].length).trim()&&i+1<rows.length) {
-      const next=rows[i+1],nextText=normalizeThaiDigits(next.text).replace(/(\d)\s*([.,])\s*(?=\d)/g,'$1$2');
-      if(next.cy-row.cy<=4*Math.max(row.height,next.height)&&valueOnly.test(nextText)) input+='\n'+nextText;
+    layoutLabelRows++;
+    let input=line.slice(match.index);
+    let rest=line.slice(match.index+match[0].length).trim();
+    if(!rest&&i+1<rows.length) {
+      const next=rows[i+1],nextText=normalizeRow(next.text);
+      if(next.cy-row.cy<=4*Math.max(row.height,next.height)&&valueOnly.test(nextText)) {input+='\n'+nextText;rest=nextText;}
     }
     const result=diagnoseSlipAmount(input);
-    if(result.source==='label'&&result.amountCents) layoutCandidates.add(result.amountCents);
-    if(result.source==='label'&&result.candidateCount>1) layoutConflict=true;
+    if(result.source==='label'&&result.amountCents) {layoutCandidates.add(result.amountCents);continue;}
+    // On a visually anchored amount row, one two-decimal value can be separated from incidental bare digits.
+    if(result.source==='label'&&result.candidateCount>1) {
+      const decimals=decimalValues(rest);
+      if(decimals.size===1) layoutCandidates.add([...decimals][0]);
+      else layoutConflict=true;
+    }
   }
-  const details={layoutRows:rows.length,layoutCandidates:layoutCandidates.size};
+  const details={layoutRows:rows.length,layoutLabelRows,layoutCandidates:layoutCandidates.size};
   if(layoutConflict||layoutCandidates.size>1) return {...raw,...details,amountCents:null,source:'layout-conflict'};
   if(layoutCandidates.size===1) {
     const amount=[...layoutCandidates][0];
     if(raw.amountCents&&raw.source==='label'&&raw.amountCents!==amount) return {...raw,...details,amountCents:null,source:'layout-conflict'};
     return {...raw,...details,amountCents:amount,source:'layout-label'};
   }
+  // SCB and K PLUS THB slips can have a single decimal amount without a currency on the same OCR line.
+  // Use this narrow fallback only with one recognized amount label and ambiguous bare digits, never for conflicting labeled amounts.
+  if(!raw.amountCents&&raw.labelsFound===1&&raw.source==='label'&&raw.candidateCount>1&&/(?:\bSCB\b|ไทยพาณิชย์|กสิกร|K\s*\+|K\s*PLUS)/i.test(ocrText)&&!/\b(?:USD|SGD|EUR|GBP|JPY|CNY)\b|[$€£¥]/i.test(ocrText)) {
+    const decimals=new Set();
+    for(const sourceLine of String(ocrText||'').split('\n')) {
+      const line=normalizeRow(sourceLine);
+      if(exclude.test(line)||dateTime.test(line)||metadata.test(line)&&!amountLabel.test(line)) continue;
+      for(const cents of decimalValues(line)) decimals.add(cents);
+    }
+    if(decimals.size===1&&raw.candidates.includes([...decimals][0])) return {...raw,...details,amountCents:[...decimals][0],source:'bank-single-decimal',bankDecimalCandidates:1};
+    return {...raw,...details,bankDecimalCandidates:decimals.size};
+  }
   return {...raw,...details};
 }
-
 function parseSlipNote(ocrText) {
   const lines=String(ocrText||'').replace(/\r/g,'').split('\n').map(line=>line.trim()).filter(Boolean);
   const label=/(หมายเหตุ(?:การโอน)?|บันทึกช่วยจำ|ข้อความถึงผู้รับ|memo|note)\s*[:：]?\s*/i;
@@ -234,7 +258,7 @@ async function expenseSlipPrompt(env,event) {
     return reply(env,event.replyToken,[text('OCR ไม่พบข้อความในรูป กรุณาส่งสลิปต้นฉบับที่เห็นยอด หรือพิมพ์ ลงบัญชี เพื่อกรอกเอง')]);
   }
   const slipOcr=diagnoseSlipVision(visionPage,ocrText);
-  const {amountCents:_,...safeDiagnostic}=slipOcr;
+  const {amountCents:_,candidates:__,...safeDiagnostic}=slipOcr;
   console.log('slip_ocr_diagnostic',JSON.stringify({...safeDiagnostic,hasAmount:!!slipOcr.amountCents}));
   const cents=slipOcr.amountCents;
   if (!cents) return reply(env,event.replyToken,[text('ยังอ่านยอดจากสลิปได้ไม่ชัด กรุณาส่งรูปใหม่ให้เห็นยอดเต็ม หรือพิมพ์ ลงบัญชี แล้วเลือก จ่ายเงิน')]);
