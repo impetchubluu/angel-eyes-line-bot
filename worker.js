@@ -165,23 +165,25 @@ function diagnoseSlipVision(visionPage,ocrText) {
     for(const match of value.matchAll(/(?<![\d.])(?:\d{1,3}(?:,\d{3})+|\d{1,9})\.\d{2}(?![\d.])/g)) for(const cents of amountValuesFromLine(match[0])) values.add(cents);
     return values;
   };
-  const layoutCandidates=new Set();let layoutConflict=false,layoutLabelRows=0;
+  const layoutCandidates=new Set(), anchoredDecimals=new Set();let layoutConflict=false,layoutLabelRows=0;
   for(let i=0;i<rows.length;i++) {
     const row=rows[i],line=normalizeRow(row.text),match=amountLabel.exec(line);
     if(!match||exclude.test(line)) continue;
     layoutLabelRows++;
     let input=line.slice(match.index);
     let rest=line.slice(match.index+match[0].length).trim();
+    const sameRowRest=rest;
     if(!rest&&i+1<rows.length) {
       const next=rows[i+1],nextText=normalizeRow(next.text);
       if(next.cy-row.cy<=4*Math.max(row.height,next.height)&&valueOnly.test(nextText)) {input+='\n'+nextText;rest=nextText;}
     }
     const result=diagnoseSlipAmount(input);
-    if(result.source==='label'&&result.amountCents) {layoutCandidates.add(result.amountCents);continue;}
+    const exactRowDecimals=decimalValues(sameRowRest);
+    if(result.source==='label'&&result.amountCents) {layoutCandidates.add(result.amountCents);if(exactRowDecimals.size===1&&exactRowDecimals.has(result.amountCents)) anchoredDecimals.add(result.amountCents);continue;}
     // On a visually anchored amount row, one two-decimal value can be separated from incidental bare digits.
     if(result.source==='label'&&result.candidateCount>1) {
       const decimals=decimalValues(rest);
-      if(decimals.size===1) layoutCandidates.add([...decimals][0]);
+      if(decimals.size===1) {const chosen=[...decimals][0];layoutCandidates.add(chosen);if(exactRowDecimals.size===1&&exactRowDecimals.has(chosen)) anchoredDecimals.add(chosen);}
       else layoutConflict=true;
     }
   }
@@ -189,7 +191,20 @@ function diagnoseSlipVision(visionPage,ocrText) {
   if(layoutConflict||layoutCandidates.size>1) return {...raw,...details,amountCents:null,source:'layout-conflict'};
   if(layoutCandidates.size===1) {
     const amount=[...layoutCandidates][0];
-    if(raw.amountCents&&raw.source==='label'&&raw.amountCents!==amount) return {...raw,...details,amountCents:null,source:'layout-conflict'};
+    if(raw.amountCents&&raw.source==='label'&&raw.amountCents!==amount) {
+      // A bank bill may emit the label and amount far apart in linear OCR order.
+      // Only reconcile if the clearly anchored same-row decimal is the sole positive
+      // two-decimal monetary token in the full OCR, and no explicit currency value conflicts.
+      const bank=/(?:\bSCB\b|ไทยพาณิชย์|กสิกร|K\s*\+|K\s*PLUS)/i.test(ocrText);
+      const foreign=/\b(?:USD|SGD|EUR|GBP|JPY|CNY)\b|[$€£¥]/i.test(ocrText);
+      const allText=normalizeThaiDigits(ocrText).replace(/(\d)\s*([.,])\s*(?=\d)/g,'$1$2');
+      const textDecimals=decimalValues(allText), marked=new Set();
+      const markedPattern=/(?:฿\s*|THB\s*)(?:\d{1,3}(?:,\d{3})+|\d{1,9})(?:\.\d{1,2})?|(?:\d{1,3}(?:,\d{3})+|\d{1,9})(?:\.\d{1,2})?\s*(?:บาท|THB|฿)/gi;
+      for(const token of allText.matchAll(markedPattern)) for(const cents of amountValuesFromLine(token[0])) marked.add(cents);
+      const agrees=bank&&!foreign&&layoutLabelRows===1&&raw.labelsFound===1&&anchoredDecimals.has(amount)&&textDecimals.size===1&&textDecimals.has(amount)&&[...marked].every(v=>v===amount);
+      if(agrees) return {...raw,...details,amountCents:amount,source:'layout-decimal-consensus',textDecimalCount:1};
+      return {...raw,...details,amountCents:null,source:'layout-conflict',textDecimalCount:textDecimals.size};
+    }
     return {...raw,...details,amountCents:amount,source:'layout-label'};
   }
   // SCB and K PLUS THB slips can have a single decimal amount without a currency on the same OCR line.
