@@ -118,6 +118,70 @@ function diagnoseSlipAmount(ocrText) {
   return {amountCents:values.size===1?[...values][0]:null,textLength:sourceText.length,labelsFound,candidateCount:values.size,source};
 }
 function parseSlipAmount(ocrText) { return diagnoseSlipAmount(ocrText).amountCents; }
+function slipLayoutRows(visionPage) {
+  const words=[];
+  function add(value,box,scaleX=1,scaleY=1) {
+    if(!value||words.length>=1000) return;
+    const v=box?.vertices||box?.normalizedVertices; if(!Array.isArray(v)||v.length<4) return;
+    const normalized=!box.vertices;
+    const xs=v.map(p=>Number(p.x||0)*(normalized?scaleX:1)),ys=v.map(p=>Number(p.y||0)*(normalized?scaleY:1));
+    const left=Math.min(...xs),top=Math.min(...ys),bottom=Math.max(...ys);
+    if(!Number.isFinite(left+top+bottom)||bottom<=top) return;
+    words.push({value,left,top,bottom,cy:(top+bottom)/2,height:bottom-top});
+  }
+  const pages=visionPage?.fullTextAnnotation?.pages||[];
+  if(pages.length>1) return [];
+  for(const page of pages) for(const block of page.blocks||[]) for(const para of block.paragraphs||[]) for(const word of para.words||[]) {
+    add((word.symbols||[]).map(s=>s.text||'').join(''),word.boundingBox,page.width||1,page.height||1);
+  }
+  if(!words.length) for(const item of (visionPage?.textAnnotations||[]).slice(1)) add(item.description,item.boundingPoly);
+  if(words.length<2||words.length>=1000) return [];
+  const heights=words.map(w=>w.height).sort((a,b)=>a-b),median=heights[Math.floor(heights.length/2)];
+  const rows=[];
+  for(const word of words.sort((a,b)=>a.cy-b.cy||a.left-b.left)) {
+    let row=null,best=Infinity;
+    for(const candidate of rows) {
+      const distance=Math.abs(candidate.cy-word.cy);
+      const overlap=Math.min(candidate.bottom,word.bottom)-Math.max(candidate.top,word.top);
+      if((distance<=median*.45||overlap>=Math.min(candidate.bottom-candidate.top,word.height)*.55)&&distance<best) {row=candidate;best=distance;}
+    }
+    if(!row) {rows.push({parts:[word],cy:word.cy,top:word.top,bottom:word.bottom});continue;}
+    row.cy=(row.cy*row.parts.length+word.cy)/(row.parts.length+1);row.parts.push(word);
+    row.top=Math.min(row.top,word.top);row.bottom=Math.max(row.bottom,word.bottom);
+  }
+  return rows.sort((a,b)=>a.cy-b.cy).map(row=>({cy:row.cy,height:row.bottom-row.top,text:row.parts.sort((a,b)=>a.left-b.left).map(w=>w.value).join(' ').replace(/จำนวน\s+เงิน/g,'จำนวนเงิน').replace(/ค่า\s*ธรรม\s*เนียม/g,'ค่าธรรมเนียม').replace(/ยอด\s+เงิน/g,'ยอดเงิน').replace(/คง\s+เหลือ/g,'คงเหลือ')}));
+}
+function diagnoseSlipVision(visionPage,ocrText) {
+  const raw=diagnoseSlipAmount(ocrText);
+  const rows=slipLayoutRows(visionPage);
+  if(!rows.length) return {...raw,layoutRows:0,layoutCandidates:0};
+  const amountLabel=/^\s*(?:จำนวน(?:เงิน)?(?:ที่โอน|ที่ชำระ)?|ยอด(?:เงิน|โอน|ชำระ|รวม)?|ยอดที่โอน|transfer\s+amount|amount|total)\s*[:：]?\s*/i;
+  const exclude=/คงเหลือ|ในบัญชี|ก่อนโอน|หลังโอน|balance|ค่าธรรมเนียม|ค่าบริการ|fee/i;
+  const valueOnly=/^\s*(?:฿\s*|THB\s*)?\d{1,9}(?:,\d{3})*(?:\.\d{1,2})?\s*(?:บาท|THB|฿)?\s*$/i;
+  const layoutCandidates=new Set();let layoutConflict=false;
+  for(let i=0;i<rows.length;i++) {
+    const row=rows[i],line=normalizeThaiDigits(row.text).replace(/(\d)\s*([.,])\s*(?=\d)/g,'$1$2'),match=amountLabel.exec(line);
+    if(!match||exclude.test(line)) continue;
+    let input=line;
+    // K PLUS often places the value directly below its amount label. SCB usually places it on the same row.
+    if(!line.slice(match[0].length).trim()&&i+1<rows.length) {
+      const next=rows[i+1],nextText=normalizeThaiDigits(next.text).replace(/(\d)\s*([.,])\s*(?=\d)/g,'$1$2');
+      if(next.cy-row.cy<=4*Math.max(row.height,next.height)&&valueOnly.test(nextText)) input+='\n'+nextText;
+    }
+    const result=diagnoseSlipAmount(input);
+    if(result.source==='label'&&result.amountCents) layoutCandidates.add(result.amountCents);
+    if(result.source==='label'&&result.candidateCount>1) layoutConflict=true;
+  }
+  const details={layoutRows:rows.length,layoutCandidates:layoutCandidates.size};
+  if(layoutConflict||layoutCandidates.size>1) return {...raw,...details,amountCents:null,source:'layout-conflict'};
+  if(layoutCandidates.size===1) {
+    const amount=[...layoutCandidates][0];
+    if(raw.amountCents&&raw.source==='label'&&raw.amountCents!==amount) return {...raw,...details,amountCents:null,source:'layout-conflict'};
+    return {...raw,...details,amountCents:amount,source:'layout-label'};
+  }
+  return {...raw,...details};
+}
+
 function parseSlipNote(ocrText) {
   const lines=String(ocrText||'').replace(/\r/g,'').split('\n').map(line=>line.trim()).filter(Boolean);
   const label=/(หมายเหตุ(?:การโอน)?|บันทึกช่วยจำ|ข้อความถึงผู้รับ|memo|note)\s*[:：]?\s*/i;
@@ -169,7 +233,7 @@ async function expenseSlipPrompt(env,event) {
     console.log('slip_ocr_no_text');
     return reply(env,event.replyToken,[text('OCR ไม่พบข้อความในรูป กรุณาส่งสลิปต้นฉบับที่เห็นยอด หรือพิมพ์ ลงบัญชี เพื่อกรอกเอง')]);
   }
-  const slipOcr=diagnoseSlipAmount(ocrText);
+  const slipOcr=diagnoseSlipVision(visionPage,ocrText);
   const {amountCents:_,...safeDiagnostic}=slipOcr;
   console.log('slip_ocr_diagnostic',JSON.stringify({...safeDiagnostic,hasAmount:!!slipOcr.amountCents}));
   const cents=slipOcr.amountCents;
