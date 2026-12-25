@@ -133,9 +133,10 @@ async function expenseSlipPrompt(env,event) {
 }
 
 const configuredStaff = env => new Set((env.LINE_STAFF_IDS||'').split(',').map(value=>value.trim()).filter(Boolean));
+const flowIdFor = event => /^[0-9A-HJKMNP-TV-Z]{26}$/.test(String(event.webhookEventId||'')) ? event.webhookEventId : makeFlowId();
 const makeFlowId = () => { const alphabet='0123456789ABCDEFGHJKMNPQRSTVWXYZ'; const bytes=crypto.getRandomValues(new Uint8Array(26)); return Array.from(bytes,n=>alphabet[n&31]).join(''); };
 async function flowPostbackAction(env,event,button) {
-  const payload=toUrl(bytesToBase64(encoder.encode(JSON.stringify([String(button.text),Date.now()+10*60*1000]))));
+  const payload=toUrl(bytesToBase64(encoder.encode(JSON.stringify([String(button.text),Date.now()+10*60*1000,button.id||null]))));
   const binding=[event.source.groupId,event.source.userId,payload].join('|');
   const sig=await sign(env.LINE_SHEETS_SECRET,'flow|'+binding);
   const data='f.'+payload+'.'+sig;
@@ -144,14 +145,16 @@ async function flowPostbackAction(env,event,button) {
 }
 async function flowMessage(env,event,result) {
   if (result.saved) {
-    const lines=[result.rentAmount?'บันทึกรายการและบิลจองแล้ว':'บันทึกลงจดยอดแล้ว',result.category]; if(result.rentAmount) lines.push('บิลจอง · รอนัดวัน');
-    if (result.rentAmount) lines.push('ค่าเช่าเต็ม '+money(result.rentAmount));
-    if (result.cashAmount) lines.push((result.rentAmount?'ยอดลงบัญชี ':result.sign>0?'รับเงินจริง ':'จ่ายเงินจริง ')+money(result.cashAmount)+(result.method?' · '+result.method:''));
-    else lines.push(result.rentAmount?'ยังไม่ลงเงินเข้าในจดยอด':'ยังไม่มีเงินเข้า/ออกวันนี้');
-    if (result.rentalId) lines.push('รหัสรายการเช่า '+result.rentalId);
+    const lines=['บันทึกบัญชีแล้ว',result.category+' · '+money(result.cashAmount)];
+    if (result.model) {
+      lines.push([result.model,result.color,result.tier,result.days+' วัน'].filter(Boolean).join(' · '));
+    }
+    if (result.savedAt) lines.push(result.savedAt);
+    if (result.rentalId) lines.push('บิล '+result.rentalId);
+    else if (result.id) lines.push('อ้างอิง '+result.id.slice(-8));
     return {type:'text',text:lines.join('\n')};
   }
-  const buttons=result.confirm?[{label:'บันทึกยอด',text:'บันทึกยอด'},{label:'ยกเลิก',text:'ยกเลิก'}]:(result.buttons||[]);
+  const buttons=result.confirm?[{label:'บันทึกยอด',text:'บันทึกยอด',id:result.id},{label:'ยกเลิก',text:'ยกเลิก'}]:(result.buttons||[]);
   const messageText=result.confirm?result.summary:(result.prompt||'');
   if(buttons.length&&buttons.length<=4) {
     const actions=await Promise.all(buttons.map(button=>flowPostbackAction(env,event,button)));
@@ -168,6 +171,23 @@ async function callSheet(env, phase, command) {
   const res = await fetch(env.LINE_SHEETS_URL,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({body,sig}),signal:AbortSignal.timeout(18000)});
   if(!res.ok) throw Error('Sheets service error');
   return res.json();
+}
+const uncertainCommitMessage='ยังยืนยันผลไม่ได้ กดปุ่มเดิมเพื่อเช็กอีกครั้ง อย่าเปิดรายการใหม่สำหรับยอดนี้';
+async function confirmLedger(env, command) {
+  try {
+    const result=await callSheet(env,'flowConfirm',command);
+    if (result.saved&&result.outcome==='committed') return result;
+    if (result.outcome==='rejected') return result;
+  } catch {
+    // A timeout can occur after the sheet has committed the row.
+  }
+  try {
+    const observed=await callSheet(env,'flowStatus',command);
+    if (observed.saved&&observed.outcome==='committed') return observed;
+  } catch {
+    // Keep the same transaction ID when staff retries.
+  }
+  return {outcome:'unknown',message:uncertainCommitMessage};
 }
 async function reply(env, replyToken, messages) {
   const res = await fetch('https://api.line.me/v2/bot/message/reply',{method:'POST',headers:{'Content-Type':'application/json',Authorization:'Bearer '+env.LINE_ACCESS_TOKEN},body:JSON.stringify({replyToken,messages}),signal:AbortSignal.timeout(8000)});
@@ -223,8 +243,22 @@ async function onPostback(env,event) {
   const binding=[event.source.groupId,event.source.userId,payload].join('|');
   if(intent==='f') {
     if(!await isSigned(env.LINE_SHEETS_SECRET,fromUrl(sig),encoder.encode('flow|'+binding))) return reply(env,event.replyToken,[text('ปุ่มนี้ไม่ถูกต้อง กรุณาเริ่มแบบฟอร์มใหม่')]);
-    const [choice,expires]=JSON.parse(new TextDecoder().decode(base64ToBytes(fromUrl(payload))));
+    const [choice,expires,id]=JSON.parse(new TextDecoder().decode(base64ToBytes(fromUrl(payload))));
+    const who={groupId:event.source.groupId,userId:event.source.userId};
+    if (choice==='บันทึกยอด'&&/^[0-9A-HJKMNP-TV-Z]{26}$/.test(id||'')) {
+      const command={...who,id};
+      let result;
+      if (Date.now()<=expires) result=await confirmLedger(env,command);
+      else {
+        try { result=await callSheet(env,'flowStatus',command); } catch {}
+      }
+      const message=result?.outcome==='committed'&&result.saved
+        ? await flowMessage(env,event,result)
+        : text(result?.message||uncertainCommitMessage);
+      return reply(env,event.replyToken,[message]);
+    }
     if(Date.now()>expires) return reply(env,event.replyToken,[text('ปุ่มหมดอายุ พิมพ์ ลงบัญชี เพื่อเริ่มใหม่')]);
+    if(choice==='บันทึกยอด') return reply(env,event.replyToken,[text('ปุ่มรุ่นเดิม พิมพ์ ดูยอดก่อนบันทึก เพื่อเปิดปุ่มใหม่')]);
     const flow=await callSheet(env,'flowStep',{groupId:event.source.groupId,userId:event.source.userId,text:choice,eventId:event.webhookEventId});
     if(!flow.ok) return reply(env,event.replyToken,[text(flow.message||'ระบบชีตยังไม่พร้อม')]);
     if(flow.saved||flow.active) return reply(env,event.replyToken,[await flowMessage(env,event,flow)]);
@@ -371,21 +405,21 @@ async function onEvent(env,event) {
     catch { return reply(env,replyToken,[text('ทำตัวอย่างวันนัดไม่ได้ กรุณาลองใหม่')]); }
   }
   if(input==='ลงบัญชี') {
-    try { const flow=await callSheet(env,'flowStart',{id:makeFlowId(),groupId:source.groupId,userId:source.userId}); if(!flow.ok) return reply(env,replyToken,[text(flow.message||'เริ่มแบบฟอร์มไม่ได้')]); return reply(env,replyToken,[await flowMessage(env,event,flow)]); }
+    try { const flow=await callSheet(env,'flowStart',{id:flowIdFor(event),groupId:source.groupId,userId:source.userId}); if(!flow.ok) return reply(env,replyToken,[text(flow.message||'เริ่มแบบฟอร์มไม่ได้')]); return reply(env,replyToken,[await flowMessage(env,event,flow)]); }
     catch { return reply(env,replyToken,[text('เริ่มแบบฟอร์มไม่ได้ กรุณาลองใหม่')]); }
   }
   const mini12Only = /^mini\s*12$/i.test(input);
   // A complete rental shortcut must not be consumed by an unfinished form.
   if(!input.toUpperCase().startsWith('ยกเลิก LN-') && !mini12Only && parseCommand(input)?.mode !== 'Q') {
-    try { const flow=await callSheet(env,'flowStep',{groupId:source.groupId,userId:source.userId,text:input,eventId:event.webhookEventId}); if(!flow.ok) return reply(env,replyToken,[text(flow.message||'ระบบชีตยังไม่พร้อม')]); if(flow.saved||flow.active) return reply(env,replyToken,[await flowMessage(env,event,flow)]); if(['รับเงิน','จ่ายเงิน'].includes(input)) return reply(env,replyToken,[text('ไม่พบแบบฟอร์มที่กำลังกรอก พิมพ์ ลงบัญชี เพื่อเริ่มใหม่')]); }
-    catch { return reply(env,replyToken,[text('แบบฟอร์มยังเชื่อมชีตไม่ได้ กรุณาลองส่งอีกครั้ง')]); }
+    try { const flow=await callSheet(env,'flowStep',{groupId:source.groupId,userId:source.userId,text:input,eventId:event.webhookEventId}); if(!flow.ok) return reply(env,replyToken,[text(input==='บันทึกยอด'&&flow.outcome!=='rejected'?uncertainCommitMessage:(flow.message||'ระบบชีตยังไม่พร้อม'))]); if(input==='บันทึกยอด'&&flow.outcome==='unknown') return reply(env,replyToken,[text(uncertainCommitMessage)]); if(flow.saved||flow.active) return reply(env,replyToken,[await flowMessage(env,event,flow)]); if(['รับเงิน','จ่ายเงิน'].includes(input)) return reply(env,replyToken,[text('ไม่พบแบบฟอร์มที่กำลังกรอก พิมพ์ ลงบัญชี เพื่อเริ่มใหม่')]); }
+    catch { return reply(env,replyToken,[text(input==='บันทึกยอด'?uncertainCommitMessage:'แบบฟอร์มยังเชื่อมชีตไม่ได้ กรุณาลองส่งอีกครั้ง')]); }
   }
 if(!mini12Only && !/^(?:บันทึกเช่า:|ลงบัญชี|เช็กเรท|เช็คเรท|เช็กราคา|เช็คราคา|ยกเลิก)|\s+(?:เรท\s*)?(?:ใน|นอก)(?:\s*ฬ|\s*จุฬา)?\s*(?:\d{1,3}|หนึ่ง)\s*(?:วัน)?(?:\s+(?:ปีเกิด|เกิด)\s*\d{4})?(?:\s+(?:เต็ม|รับเต็ม|มัดจำ(?:\s*40%)?|ค้าง|ยังไม่รับ|(?:รับบางส่วน|รับ)\s*\d+(?:\.\d{1,2})?(?:\s*บาท)?))?$/u.test(input)) return;
   const parsed=mini12Only ? {mode:'Q',input:'Fujifilm Instax Mini 12',payment:null,paymentAmount:null} : parseCommand(input);
   if(!parsed) return reply(env,replyToken,[text(help)]);
   if(parsed.mode==='Q') {
   try {
-    let flow=await callSheet(env,'flowStart',{id:makeFlowId(),groupId:source.groupId,userId:source.userId});
+    let flow=await callSheet(env,'flowStart',{id:flowIdFor(event),groupId:source.groupId,userId:source.userId});
     if(!flow.ok) return reply(env,replyToken,[text(flow.message||'เริ่มแบบฟอร์มไม่ได้')]);
     const steps=['รับเงิน','ค่าเช่า','เช่าใหม่',parsed.input];
     // Record the full rental amount after confirmation; legacy payment suffixes are ignored.
