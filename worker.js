@@ -49,30 +49,51 @@ function amountValuesFromLine(value) {
 }
 function diagnoseSlipAmount(ocrText) {
   const sourceText=String(ocrText||'');
-  const lines=normalizeThaiDigits(sourceText).replace(/\r/g,'').split('\n').map(line=>line.replace(/\s+/g,' ').trim()).filter(Boolean);
-  const labels=/(จำนวนเงิน(?:ที่โอน)?|จำนวน|ยอด(?:เงิน|โอน|ชำระ)?|ยอดที่โอน|transfer\s+amount|amount|total)\s*[:：]?\s*/i;
+  let lines=normalizeThaiDigits(sourceText).replace(/\r/g,'').split('\n').map(line=>line.replace(/\s+/g,' ').replace(/(\d)\s*([.,])\s*(?=\d)/g,'$1$2').trim()).filter(Boolean);
+  const labels=/(จำนวนเงิน(?:ที่โอน|ที่ชำระ)?|จำนวน|ยอด(?:เงิน|โอน|ชำระ|รวม)?|ยอดที่โอน|transfer\s+amount|\bamount\b|\btotal\b)\s*[:：]?\s*/i;
+  const nonAmount=/(?:ค่าธรรมเนียม|ค่าบริการ|ยอด(?:เงิน)?(?:คงเหลือ|ในบัญชี)|คงเหลือ|ยอดเงินก่อนโอน|ยอดเงินหลังโอน|available\s+balance|(?:account|remaining|current)\s+balance|\bbalance\b|\bfees?\b)/i;
+  const metadata=/(?:วันที่|เวลา|เลขที่|หมายเลข|อ้างอิง|รหัส|biller|reference|account|fee)/i;
+  const dateTime=/\d{1,2}[\/-]\d{1,2}[\/-]\d{2,4}|\d{1,2}\.\d{1,2}\.\d{2,4}|\d{1,2}:\d{2}/;
+  const amountToken=/(?:฿\s*|THB\s*)(?:\d{1,3}(?:,\d{3})+|\d{1,9})(?:\.\d{1,2})?|(?:\d{1,3}(?:,\d{3})+|\d{1,9})(?:\.\d{1,2})?\s*(?:บาท|THB|฿)/gi;
+  lines=lines.flatMap(line=>{
+    const label=labels.exec(line), other=nonAmount.exec(line);
+    if(label&&other&&other.index>label.index+label[0].length&&/\d/.test(line.slice(label.index+label[0].length,other.index))) return [line.slice(0,other.index).trim(),line.slice(other.index).trim()];
+    return [line];
+  });
+  const excluded=new Set();
+  for(let i=0;i<lines.length;i++) {
+    if(!nonAmount.test(lines[i])) continue;
+    excluded.add(i);
+    // A fee/balance label on its own must not turn its following value into the transfer amount.
+    if(!/\d/.test(lines[i])&&i+1<lines.length&&!labels.test(lines[i+1])&&!metadata.test(lines[i+1])&&/^(?:฿\s*|THB\s*)?\d[\d,.]*(?:\s*(?:บาท|THB|฿))?$/i.test(lines[i+1])) excluded.add(i+1);
+  }
   const values=new Set(); let labelsFound=0; let source='none';
   for(let i=0;i<lines.length;i++) {
+    if(excluded.has(i)) continue;
     const match=labels.exec(lines[i]); if(!match) continue; labelsFound++;
-    let found=amountValuesFromLine(lines[i].slice(match.index+match[0].length).trim());
+    let tail=lines[i].slice(match.index+match[0].length).trim();
+    // Do not treat reference numbers or timestamps as additional amount candidates.
+    const meta=tail.search(metadata); if(meta>=0) tail=tail.slice(0,meta);
+    let found=dateTime.test(tail)?[]:amountValuesFromLine(tail);
     for(let j=i+1;!found.length&&j<Math.min(lines.length,i+3);j++) {
-      if(labels.test(lines[j])) break;
-      if(/(?:วันที่|เวลา|เลขที่|หมายเลข|อ้างอิง|ค่าธรรมเนียม|reference|account|fee)/i.test(lines[j])||/\d{1,2}[\/-]\d{1,2}[\/-]\d{2,4}|\d{1,2}:\d{2}/.test(lines[j])) continue;
+      if(labels.test(lines[j])||nonAmount.test(lines[j])) break;
+      if(excluded.has(j)||metadata.test(lines[j])||dateTime.test(lines[j])) continue;
       found=amountValuesFromLine(lines[j]);
     }
     if(found.length) { source='label'; for(const cents of found) values.add(cents); }
   }
   if(values.size===0) {
-    for(const line of lines) {
-      if(!/(?:฿|บาท|THB)/i.test(line)) continue;
-      for(const cents of amountValuesFromLine(line)) values.add(cents);
+    for(let i=0;i<lines.length;i++) {
+      const line=lines[i];
+      if(excluded.has(i)||metadata.test(line)||dateTime.test(line)) continue;
+      for(const candidate of line.matchAll(amountToken)) for(const cents of amountValuesFromLine(candidate[0])) values.add(cents);
     }
     if(values.size) source='currency';
   }
   if(values.size===0&&(labelsFound>0||/(?:จ่ายบิลสำเร็จ|โอนเงินสำเร็จ|ชำระเงินสำเร็จ|SCB|K\+|K\s?PLUS|ไทยพาณิชย์|กสิกร)/i.test(sourceText))) {
-    for(const line of lines) {
-      if(/(?:วันที่|เวลา|เลขที่|หมายเลข|อ้างอิง|รหัส|biller|reference|account|fee)/i.test(line)||/\d{1,2}[\/-]\d{1,2}[\/-]\d{2,4}|\d{1,2}:\d{2}/.test(line)) continue;
-      if(/\d{1,2}\.\d{1,2}\.\d{2,4}/.test(line)) continue;
+    for(let i=0;i<lines.length;i++) {
+      const line=lines[i];
+      if(excluded.has(i)||metadata.test(line)||dateTime.test(line)) continue;
       const decimals=line.match(/(?:฿\s*|THB\s*)?(?:\d{1,3}(?:,\d{3})+|\d{1,7})\.\d{1,2}\s*(?:บาท|THB)?/gi)||[];
       for(const decimal of decimals) for(const cents of amountValuesFromLine(decimal)) values.add(cents);
     }
@@ -122,7 +143,16 @@ async function expenseSlipPrompt(env,event) {
   const vision=await fetch('https://vision.googleapis.com/v1/images:annotate',{method:'POST',headers:{'Content-Type':'application/json','X-Goog-Api-Key':env.VISION_API_KEY},body:JSON.stringify({requests:[{image:{content:arrayBufferToBase64(image)},features:[{type:'DOCUMENT_TEXT_DETECTION',maxResults:1}]}]}),signal:AbortSignal.timeout(20000)});
   if (!vision.ok) return reply(env,event.replyToken,[text('อ่านสลิปไม่สำเร็จ กรุณาส่งรูปใหม่ หรือพิมพ์ ลงบัญชี')]);
   const visionResult=await vision.json();
-  const ocrText=String(visionResult?.responses?.[0]?.fullTextAnnotation?.text||'');
+  const visionPage=visionResult?.responses?.[0];
+  if (visionPage?.error) {
+    console.log('slip_ocr_provider_error',JSON.stringify({code:Number(visionPage.error.code)||0}));
+    return reply(env,event.replyToken,[text('ระบบ OCR อ่านรูปไม่ได้ชั่วคราว กรุณาลองอีกครั้ง หรือพิมพ์ ลงบัญชี เพื่อกรอกเอง')]);
+  }
+  const ocrText=String(visionPage?.fullTextAnnotation?.text||visionPage?.textAnnotations?.[0]?.description||'');
+  if (!ocrText.trim()) {
+    console.log('slip_ocr_no_text');
+    return reply(env,event.replyToken,[text('OCR ไม่พบข้อความในรูป กรุณาส่งสลิปต้นฉบับที่เห็นยอด หรือพิมพ์ ลงบัญชี เพื่อกรอกเอง')]);
+  }
   const slipOcr=diagnoseSlipAmount(ocrText);
   console.log('slip_ocr_diagnostic',JSON.stringify(slipOcr));
   const cents=slipOcr.amountCents;
